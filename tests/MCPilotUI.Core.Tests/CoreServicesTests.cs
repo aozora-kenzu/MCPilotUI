@@ -673,5 +673,67 @@ public sealed class CoreServicesTests : IDisposable
             await serve;
         }
     }
+
+    [Fact]
+    public void CloudflareService_ResolveCredentialsFullPathHandlesSingleQuotesAndInvalidPaths()
+    {
+        // Review fix round 6 (rendah): config editan manual boleh memakai
+        // kutip tunggal; karakter path tidak valid harus gagal bersih (null).
+        var tunnelId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        Directory.CreateDirectory(PortablePaths.CloudflaredDir);
+        var credsPath = Path.Combine(PortablePaths.CloudflaredDir, tunnelId + ".json");
+        File.WriteAllText(credsPath, "{}");
+        File.WriteAllText(PortablePaths.CloudflaredCertPath, "dummy-cert");
+        File.WriteAllText(PortablePaths.CloudflaredConfigPath,
+            "tunnel: " + tunnelId + "\ncredentials-file: '" + tunnelId + ".json'\ningress:\n  - hostname: mcp.example.test\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n");
+        Assert.Equal(credsPath, CloudflareService.ResolveCredentialsFullPath());
+
+        // Karakter path tidak valid (NUL) tidak boleh melempar.
+        File.WriteAllText(PortablePaths.CloudflaredConfigPath,
+            "tunnel: " + tunnelId + "\ncredentials-file: 'bad\u0000name.json'\ningress:\n  - hostname: mcp.example.test\n    service: http://127.0.0.1:8787\n  - service: http_status:404\n");
+        Assert.Null(CloudflareService.ResolveCredentialsFullPath());
+    }
+
+    [Fact]
+    public async Task ProcessRunner_CheckPublicHealthAsyncTimesOutOnHangingBody()
+    {
+        // Review fix round 6 (tinggi): proxy yang mengirim header 200
+        // lalu menggantung harus gagal dalam ~3 detik, bukan menunggu
+        // tanpa batas dan mengunci _refreshingHealth di RefreshHealthAsync.
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serve = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var buffer = new byte[4096];
+                _ = await stream.ReadAsync(buffer);
+                var header = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(header);
+                // Kirim header lalu diam 10 detik: klien harus timeout duluan.
+                await Task.Delay(TimeSpan.FromSeconds(10));
+            }
+            catch
+            {
+                // Abaikan: klien boleh menutup lebih dulu.
+            }
+        });
+        try
+        {
+            var started = DateTime.UtcNow;
+            Assert.False(await ProcessRunner.CheckPublicHealthAsync($"http://127.0.0.1:{port}"));
+            Assert.True((DateTime.UtcNow - started).TotalSeconds < 8);
+        }
+        finally
+        {
+            listener.Stop();
+            // Server masih diam sampai 10 detik: jangan tunggu penuh.
+            _ = await Task.WhenAny(serve, Task.Delay(TimeSpan.FromSeconds(1)));
+        }
+    }
 }
 

@@ -450,7 +450,21 @@ public sealed class PortableToolsService
             return (false, "frpc download failed: " + ex.Message);
         }
 
-        var (checksumOk, checksumDetail) = await VerifyFrpZipChecksumAsync(zipPath, token);
+        bool checksumOk;
+        string checksumDetail;
+        try
+        {
+            (checksumOk, checksumDetail) = await VerifyFrpZipChecksumAsync(zipPath, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancel tepat saat verifikasi checksum: hapus zip yang
+            // tertinggal di data\downloads, lalu teruskan pembatalan
+            // (bukan ditelan jadi sukses/gagal biasa).
+            TryDeleteFile(zipPath);
+            throw;
+        }
+
         if (!checksumOk)
         {
             TryDeleteFile(zipPath);
@@ -471,6 +485,7 @@ public sealed class PortableToolsService
             var inner = Path.Combine(extractTo, FrpService.FrpZipInnerFolder, "frpc.exe");
             if (!File.Exists(inner))
             {
+                TryDeleteFile(zipPath);
                 return (false, "frpc zip extracted but frpc.exe not found.");
             }
 
@@ -481,6 +496,7 @@ public sealed class PortableToolsService
         }
         catch (Exception ex)
         {
+            TryDeleteFile(zipPath);
             return (false, "frpc extract failed: " + ex.Message);
         }
 

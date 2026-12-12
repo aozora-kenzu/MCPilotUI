@@ -601,7 +601,17 @@ public static class ProcessRunner
 
         try
         {
-            using var response = await Http.GetAsync(publicUrl.TrimEnd('/') + "/health", HttpCompletionOption.ResponseHeadersRead);
+            // HttpClient.Timeout (3 detik) hanya berlaku sampai header
+            // diterima bila memakai ResponseHeadersRead: pembacaan body
+            // butuh timeout sendiri. Tanpa ini, proxy yang mengirim
+            // header 200 lalu menggantung membuat probe ini menunggu
+            // tanpa batas — dan karena CheckFallbackAsync berjalan di
+            // bawah guard _refreshingHealth di RefreshHealthAsync,
+            // satu probe yang menggantung mengunci monitoring /health
+            // dan failover sampai aplikasi di-restart. Timeout ini
+            // membuat probe gagal bersih (return false) setelah 3 detik.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var response = await Http.GetAsync(publicUrl.TrimEnd('/') + "/health", HttpCompletionOption.ResponseHeadersRead, cts.Token);
             if (!response.IsSuccessStatusCode)
             {
                 return false;
@@ -610,11 +620,11 @@ public static class ProcessRunner
             // Cap the body: a misbehaving proxy must not make us buffer megabytes.
             // Read at most 64 KB + 1 byte, then stop: anything longer is not
             // a /health payload, and the full body is never buffered.
-            await using var stream = await response.Content.ReadAsStreamAsync();
+            await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
             var buffer = new byte[64 * 1024 + 1];
             var read = 0;
             int n;
-            while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read, buffer.Length - read))) > 0)
+            while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read, buffer.Length - read), cts.Token)) > 0)
             {
                 read += n;
             }

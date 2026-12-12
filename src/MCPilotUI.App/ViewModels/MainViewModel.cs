@@ -935,21 +935,34 @@ public partial class MainViewModel : ObservableObject, IDisposable
             // ValidateConfig() gagal, jadi config selalu ada di titik ini.
             tunnelArgs.AddRange(CloudflareService.ConfigArgsList());
             tunnelArgs.AddRange(CloudflareService.OriginCertArgsList());
+            tunnelArgs.Add("tunnel");
+            tunnelArgs.Add("run");
+            // WAJIB: --credentials-file harus SETELAH "tunnel run", bukan
+            // di level global sebelum subcommand. cloudflared memakai
+            // urfave/cli + altsrc: flag credentials-file terdaftar di
+            // subcommand run, dan altsrc mengisi flag run dari config.yml
+            // (nilai relatif "<uuid>.json") bila flag itu tidak di-set
+            // pada konteks run — flag global sebelum "tunnel" tidak
+            // terlihat oleh IsSet di level run, jadi nilai relatif dari
+            // config.yml menimpa full path global dan cloudflared gagal
+            // menemukan kredensial pada config baru. Jangan pindahkan
+            // baris ini ke atas "tunnel" lagi. (--config dan --origincert
+            // di atas TETAP global sebelum "tunnel": itu sudah benar.)
             // credentials-file di config.yml ditulis relatif terhadap
-            // data\cloudflared (portabilitas), tapi cloudflared me-resolve
-            // path relatif terhadap working directory proses (data\).
-            // Kirim full path via --credentials-file agar start Named Tunnel
+            // data\cloudflared (portabilitas), jadi kirim full path
+            // hasil ResolveCredentialsFullPath() agar start Named Tunnel
             // tidak bergantung pada CWD dan tidak gagal saat config baru
             // dibuat lewat Setup (yang menulis path relatif).
             var credsFullPath = CloudflareService.ResolveCredentialsFullPath();
-            if (!string.IsNullOrWhiteSpace(credsFullPath))
+            if (string.IsNullOrWhiteSpace(credsFullPath))
             {
-                tunnelArgs.Add("--credentials-file");
-                tunnelArgs.Add(credsFullPath);
+                ShowToast("Named Tunnel credentials could not be resolved. Run Setup Step 4 first.");
+                AppendLog("Tunnel", "Start refused: credentials-file could not be resolved to a full path.", "Tunnel");
+                return;
             }
 
-            tunnelArgs.Add("tunnel");
-            tunnelArgs.Add("run");
+            tunnelArgs.Add("--credentials-file");
+            tunnelArgs.Add(credsFullPath);
             tunnelArgs.Add(tunnelTarget);
             TunnelUrl = string.IsNullOrWhiteSpace(PublicUrl)
                 ? string.Empty
@@ -964,7 +977,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppendLog("Tunnel", $"Starting Quick Tunnel to http://127.0.0.1:{McpPort}...", "Tunnel");
         }
 
-        var started = _tunnel.Start(cloudflaredExe, tunnelArgs, PortablePaths.DataRoot, (kind, line) =>
+        // Named Tunnel: jalankan dari data\cloudflared agar path relatif
+        // di config.yml (credentials-file) konsisten dengan override CLI
+        // --credentials-file; Quick Tunnel tetap dari data\.
+        var started = _tunnel.Start(cloudflaredExe, tunnelArgs, UseNamedTunnel ? PortablePaths.CloudflaredDir : PortablePaths.DataRoot, (kind, line) =>
         {
             AppendLog(kind == "err" ? "Tunnel!" : "Tunnel", line, "Tunnel");
             if (!UseNamedTunnel)

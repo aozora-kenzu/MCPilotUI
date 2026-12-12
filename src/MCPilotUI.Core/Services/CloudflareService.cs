@@ -264,7 +264,7 @@ public static class CloudflareService
             }
             else if (line.StartsWith("credentials-file:", StringComparison.OrdinalIgnoreCase))
             {
-                creds = line["credentials-file:".Length..].Trim().Trim('"');
+                creds = line["credentials-file:".Length..].Trim().Trim('"', '\'');
             }
             else if (line.StartsWith("- hostname:", StringComparison.OrdinalIgnoreCase))
             {
@@ -389,23 +389,36 @@ public static class CloudflareService
             return null;
         }
 
-        string? creds = null;
-        foreach (var rawLine in File.ReadLines(ConfigPath))
+        try
         {
-            var line = rawLine.Trim();
-            if (line.StartsWith("credentials-file:", StringComparison.OrdinalIgnoreCase))
+            string? creds = null;
+            foreach (var rawLine in File.ReadLines(ConfigPath))
             {
-                creds = line["credentials-file:".Length..].Trim().Trim('"');
-                break;
+                var line = rawLine.Trim();
+                if (line.StartsWith("credentials-file:", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Kutip ganda maupun tunggal (config editan manual):
+                    // Trim('"') saja meninggalkan ' di sekitar path.
+                    creds = line["credentials-file:".Length..].Trim().Trim('"', '\'');
+                    break;
+                }
             }
-        }
 
-        if (string.IsNullOrWhiteSpace(creds))
+            if (string.IsNullOrWhiteSpace(creds))
+            {
+                return null;
+            }
+
+            return Path.GetFullPath(Path.IsPathRooted(creds) ? creds : Path.Combine(PortableDir, creds));
+        }
+        catch
         {
+            // config.yml hilang/terkunci di tengah baca, atau karakter
+            // path tidak valid: gagal bersih (null) daripada melempar.
+            // Pemanggil (StartTunnelCoreAsync) menolak start dengan
+            // pesan yang jelas bila full path tidak didapat.
             return null;
         }
-
-        return Path.GetFullPath(Path.IsPathRooted(creds) ? creds : Path.Combine(PortableDir, creds));
     }
 
     /// <summary>Menulis data\cloudflared\config.yml memakai Tunnel ID agar tidak ambigu.</summary>
