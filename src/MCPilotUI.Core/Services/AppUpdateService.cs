@@ -1,0 +1,322 @@
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+using MCPilotUI.Core.Models;
+
+namespace MCPilotUI.Core.Services;
+
+/// <summary>
+/// Mengecek GitHub Releases untuk MCPilotUI serta menjalankan mekanisme
+/// portable self-update & restart dengan backup rollback aman.
+/// </summary>
+public static class AppUpdateService
+{
+    public const string RepoOwner = "aozora-kenzu";
+    public const string RepoName = "MCPilotUI";
+
+    public static string RepoUrl => $"https://github.com/{RepoOwner}/{RepoName}";
+    public static string LatestReleaseApiUrl => $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
+    public static string LatestReleasePageUrl => $"{RepoUrl}/releases/latest";
+
+    private static readonly HttpClient Http = new()
+    {
+        Timeout = TimeSpan.FromMinutes(10),
+    };
+
+    static AppUpdateService()
+    {
+        var ver = GetCurrentVersion();
+        Http.DefaultRequestHeaders.UserAgent.ParseAdd($"MCPilotUI/{ver.Major}.{ver.Minor}.{ver.Build}");
+        Http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+    }
+
+    public static Version GetCurrentVersion()
+    {
+        var asm = Assembly.GetEntryAssembly() ?? typeof(AppUpdateService).Assembly;
+        var v = asm.GetName().Version;
+        return v is not null
+            ? new Version(Math.Max(0, v.Major), Math.Max(0, v.Minor), Math.Max(0, v.Build))
+            : new Version(1, 0, 0);
+    }
+
+    public static string GetCurrentVersionTag()
+    {
+        var v = GetCurrentVersion();
+        return $"v{v.Major}.{v.Minor}.{v.Build}";
+    }
+
+    public static async Task<AppUpdateCheckResult> CheckForUpdateAsync(CancellationToken ct = default)
+    {
+        var currentVer = GetCurrentVersion();
+        var currentTag = $"v{currentVer.Major}.{currentVer.Minor}.{currentVer.Build}";
+
+        try
+        {
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(15));
+            var json = await Http.GetStringAsync(LatestReleaseApiUrl, reqCts.Token);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            var tagName = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? string.Empty : string.Empty;
+            var htmlUrl = root.TryGetProperty("html_url", out var urlEl) ? urlEl.GetString() : LatestReleasePageUrl;
+
+            string? exeUrl = null;
+            string? sha256Url = null;
+            if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var asset in assets.EnumerateArray())
+                {
+                    var name = asset.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? string.Empty : string.Empty;
+                    if (name.Equals("MCPilotUI.exe.sha256", StringComparison.OrdinalIgnoreCase) ||
+                        name.EndsWith(".exe.sha256", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sha256Url = asset.TryGetProperty("browser_download_url", out var dlEl) ? dlEl.GetString() : null;
+                    }
+                    else if (name.Equals("MCPilotUI.exe", StringComparison.OrdinalIgnoreCase) ||
+                        name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        exeUrl = asset.TryGetProperty("browser_download_url", out var dlEl) ? dlEl.GetString() : null;
+                        if (name.Equals("MCPilotUI.exe", StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!TryParseTagVersion(tagName, out var latestVer))
+            {
+                return new AppUpdateCheckResult(false, false, currentTag, tagName, exeUrl, htmlUrl,
+                    $"Could not parse release tag '{tagName}'.", sha256Url);
+            }
+
+            var normalizedLatestTag = $"v{latestVer.Major}.{latestVer.Minor}.{latestVer.Build}";
+            if (latestVer > currentVer)
+            {
+                var msg = exeUrl is not null
+                    ? $"New version {normalizedLatestTag} available - click \"Update & Restart\" to install."
+                    : $"New version {normalizedLatestTag} available on GitHub Releases (no portable .exe asset found).";
+                return new AppUpdateCheckResult(true, true, currentTag, normalizedLatestTag, exeUrl, htmlUrl, msg, sha256Url);
+            }
+
+            return new AppUpdateCheckResult(true, false, currentTag, normalizedLatestTag, exeUrl, htmlUrl,
+                $"You are up to date ({currentTag}).", sha256Url);
+        }
+        catch (Exception ex)
+        {
+            return new AppUpdateCheckResult(false, false, currentTag, currentTag, null, LatestReleasePageUrl,
+                $"Update check failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Mengunduh binary baru lalu menjadwalkan swap & restart setelah proses keluar.</summary>
+    public static async Task<(bool Ok, string Message)> DownloadAndScheduleRestartAsync(
+        string downloadUrl,
+        string latestTag,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default,
+        string? sha256Url = null)
+    {
+        var currentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
+        {
+            return (false, "Could not locate running executable path.");
+        }
+
+        var exeName = Path.GetFileName(currentExe);
+        if (exeName.Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, "Self-update only runs from published portable MCPilotUI.exe (not dotnet run).");
+        }
+
+        var appDir = Path.GetDirectoryName(currentExe)!;
+        var stagedExe = Path.Combine(appDir, exeName + ".new");
+        var tempPart = Path.Combine(appDir, exeName + ".downloading");
+
+        try
+        {
+            using var response = await Http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+            response.EnsureSuccessStatusCode();
+
+            var total = response.Content.Headers.ContentLength ?? -1;
+            await using (var stream = await response.Content.ReadAsStreamAsync(ct))
+            await using (var file = File.Create(tempPart))
+            {
+                var buffer = new byte[81920];
+                long downloaded = 0;
+                int n;
+                var lastReport = DateTime.MinValue;
+
+                while ((n = await stream.ReadAsync(buffer, ct)) > 0)
+                {
+                    await file.WriteAsync(buffer.AsMemory(0, n), ct);
+                    downloaded += n;
+
+                    var now = DateTime.UtcNow;
+                    if (total > 0 && (now - lastReport).TotalMilliseconds >= 150)
+                    {
+                        lastReport = now;
+                        progress?.Report((double)downloaded / total * 100.0);
+                    }
+                }
+            }
+
+            var info = new FileInfo(tempPart);
+            if (!info.Exists || info.Length < 1024 * 100)
+            {
+                TryDelete(tempPart);
+                return (false, "Downloaded update file looks incomplete or corrupted.");
+            }
+
+            // Verify SHA-256 before staging the swap: the release publishes
+            // MCPilotUI.exe.sha256 next to the exe. Never install an unverified file.
+            var checksumUrl = string.IsNullOrWhiteSpace(sha256Url) ? downloadUrl + ".sha256" : sha256Url.Trim();
+            string expectedHash;
+            try
+            {
+                using var checksumCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                checksumCts.CancelAfter(TimeSpan.FromSeconds(30));
+                var checksumText = await Http.GetStringAsync(checksumUrl, checksumCts.Token);
+                expectedHash = checksumText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim().ToLowerInvariant() ?? string.Empty;
+            }
+            catch (Exception ex)
+            {
+                TryDelete(tempPart);
+                return (false, "Could not download the SHA-256 checksum file for this update: " + ex.Message + " Update was not installed.");
+            }
+
+            if (expectedHash.Length != 64 || expectedHash.Any(c => !Uri.IsHexDigit(c)))
+            {
+                TryDelete(tempPart);
+                return (false, "The SHA-256 checksum file for this update is invalid. Update was not installed.");
+            }
+
+            string actualHash;
+            await using (var fileStream = File.OpenRead(tempPart))
+            {
+                using var sha = SHA256.Create();
+                var hashBytes = await sha.ComputeHashAsync(fileStream, ct);
+                actualHash = Convert.ToHexString(hashBytes).ToLowerInvariant();
+            }
+
+            if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDelete(tempPart);
+                return (false, "Downloaded update failed SHA-256 verification (checksum mismatch). Update was not installed.");
+            }
+
+            progress?.Report(100.0);
+            File.Move(tempPart, stagedExe, overwrite: true);
+
+            var pid = Environment.ProcessId;
+            var backupExe = currentExe + ".old";
+            var scriptPath = Path.Combine(Path.GetTempPath(), $"mcpilotui-update-{pid}.cmd");
+            var script = $"""
+                @echo off
+                setlocal
+                set "PID={pid}"
+                set "TARGET={currentExe}"
+                set "STAGED={stagedExe}"
+                set "BACKUP={backupExe}"
+
+                :wait_exit
+                tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
+                if not errorlevel 1 (
+                  ping -n 2 127.0.0.1 >NUL
+                  goto wait_exit
+                )
+
+                set /a TRIES=0
+                :swap_exe
+                set /a TRIES+=1
+                if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
+                move /Y "%TARGET%" "%BACKUP%" >NUL 2>&1
+                move /Y "%STAGED%" "%TARGET%" >NUL 2>&1
+                if errorlevel 1 (
+                  if %TRIES% LSS 20 (
+                    ping -n 2 127.0.0.1 >NUL
+                    goto swap_exe
+                  )
+                  if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >NUL 2>&1
+                  goto cleanup
+                )
+
+                if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
+                start "" "%TARGET%"
+
+                :cleanup
+                del /F /Q "%~f0" >NUL 2>&1
+                """;
+
+            await File.WriteAllTextAsync(scriptPath, script, ct);
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/c \"{scriptPath}\"",
+                WorkingDirectory = appDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            Process.Start(startInfo);
+            return (true, $"Update {latestTag} staged. Restarting MCPilotUI...");
+        }
+        catch (OperationCanceledException)
+        {
+            TryDelete(tempPart);
+            TryDelete(stagedExe);
+            return (false, "Update download cancelled.");
+        }
+        catch (Exception ex)
+        {
+            TryDelete(tempPart);
+            TryDelete(stagedExe);
+            return (false, $"Update failed: {ex.Message}");
+        }
+    }
+
+    public static bool TryParseTagVersion(string tag, out Version version)
+    {
+        version = new Version(0, 0, 0);
+        if (string.IsNullOrWhiteSpace(tag))
+        {
+            return false;
+        }
+
+        var cleaned = tag.Trim().TrimStart('v', 'V');
+        var dashIdx = cleaned.IndexOf('-');
+        if (dashIdx >= 0)
+        {
+            cleaned = cleaned[..dashIdx];
+        }
+
+        if (!Version.TryParse(cleaned, out var parsed) || parsed is null)
+        {
+            return false;
+        }
+
+        version = new Version(
+            Math.Max(0, parsed.Major),
+            Math.Max(0, parsed.Minor),
+            Math.Max(0, parsed.Build));
+        return true;
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Abaikan kegagalan hapus file sementara.
+        }
+    }
+}

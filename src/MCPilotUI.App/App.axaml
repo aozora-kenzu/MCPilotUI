@@ -1,0 +1,79 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MCPilotUI.App.App"
+             RequestedThemeVariant="Dark">
+
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceInclude Source="avares://MCPilotUI/Styles/Icons.axaml" />
+      </ResourceDictionary.MergedDictionaries>
+
+      <!-- Palet warna ketat GitHub Dark -->
+      <Color x:Key="BgColor">#0d1117</Color>
+      <Color x:Key="SurfaceColor">#161b22</Color>
+      <Color x:Key="DeepColor">#010409</Color>
+      <Color x:Key="BorderColor">#30363d</Color>
+      <Color x:Key="BorderMutedColor">#21262d</Color>
+      <Color x:Key="TextColor">#e6edf3</Color>
+      <Color x:Key="SecondaryTextColor">#8b949e</Color>
+      <Color x:Key="MutedTextColor">#7d8590</Color>
+      <Color x:Key="BlueColor">#58a6ff</Color>
+      <Color x:Key="BlueStrongColor">#2f81f7</Color>
+      <Color x:Key="GreenColor">#3fb950</Color>
+      <Color x:Key="RedColor">#f85149</Color>
+      <Color x:Key="OrangeColor">#d29922</Color>
+      <Color x:Key="PurpleColor">#bc8cff</Color>
+      <Color x:Key="YellowColor">#e3b341</Color>
+
+      <SolidColorBrush x:Key="BgBrush" Color="{StaticResource BgColor}" />
+      <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource SurfaceColor}" />
+      <SolidColorBrush x:Key="DeepBrush" Color="{StaticResource DeepColor}" />
+      <SolidColorBrush x:Key="BorderBrush" Color="{StaticResource BorderColor}" />
+      <SolidColorBrush x:Key="BorderMutedBrush" Color="{StaticResource BorderMutedColor}" />
+      <SolidColorBrush x:Key="TextBrush" Color="{StaticResource TextColor}" />
+      <SolidColorBrush x:Key="SecondaryBrush" Color="{StaticResource SecondaryTextColor}" />
+      <SolidColorBrush x:Key="MutedBrush" Color="{StaticResource MutedTextColor}" />
+      <SolidColorBrush x:Key="BlueBrush" Color="{StaticResource BlueColor}" />
+      <SolidColorBrush x:Key="BlueStrongBrush" Color="{StaticResource BlueStrongColor}" />
+      <SolidColorBrush x:Key="GreenBrush" Color="{StaticResource GreenColor}" />
+      <SolidColorBrush x:Key="RedBrush" Color="{StaticResource RedColor}" />
+      <SolidColorBrush x:Key="OrangeBrush" Color="{StaticResource OrangeColor}" />
+      <SolidColorBrush x:Key="PurpleBrush" Color="{StaticResource PurpleColor}" />
+      <SolidColorBrush x:Key="YellowBrush" Color="{StaticResource YellowColor}" />
+
+      <!-- Font tunggal: IoskeleyMono -->
+      <FontFamily x:Key="AppFont">avares://MCPilotUI/Assets/Fonts#Ioskeley Mono</FontFamily>
+
+      <!-- Override Fluent Dark agar kontrol bawaan selalu memakai GitHub Dark -->
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Dark">
+          <Color x:Key="SystemAccentColor">#2f81f7</Color>
+          <Color x:Key="SystemAccentColorLight1">#58a6ff</Color>
+          <Color x:Key="SystemAccentColorLight2">#58a6ff</Color>
+          <Color x:Key="SystemAccentColorLight3">#58a6ff</Color>
+          <Color x:Key="SystemAccentColorDark1">#2f81f7</Color>
+          <Color x:Key="SystemAccentColorDark2">#2f81f7</Color>
+          <Color x:Key="SystemAccentColorDark3">#2f81f7</Color>
+          <SolidColorBrush x:Key="SystemControlBackgroundAltHighBrush" Color="#161b22" />
+          <SolidColorBrush x:Key="SystemControlBackgroundAltMediumBrush" Color="#0d1117" />
+          <SolidColorBrush x:Key="SystemControlBackgroundBaseLowBrush" Color="#161b22" />
+          <SolidColorBrush x:Key="SystemControlBackgroundBaseMediumLowBrush" Color="#21262d" />
+          <SolidColorBrush x:Key="SystemControlBackgroundBaseMediumBrush" Color="#30363d" />
+          <SolidColorBrush x:Key="SystemControlForegroundBaseHighBrush" Color="#e6edf3" />
+          <SolidColorBrush x:Key="SystemControlForegroundBaseMediumHighBrush" Color="#8b949e" />
+          <SolidColorBrush x:Key="SystemControlForegroundBaseMediumBrush" Color="#7d8590" />
+          <SolidColorBrush x:Key="SystemControlHighlightListLowBrush" Color="#161b22" />
+          <SolidColorBrush x:Key="SystemControlHighlightListMediumBrush" Color="#21262d" />
+          <SolidColorBrush x:Key="SystemControlHighlightListHighBrush" Color="#30363d" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
+
+  <Application.Styles>
+    <FluentTheme />
+    <StyleInclude Source="avares://MCPilotUI/Styles/Theme.axaml" />
+  </Application.Styles>
+
+</Application>

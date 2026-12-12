@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches project version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $tagVersion = $tag -replace '^v', ''
+          [xml]$csproj = Get-Content -LiteralPath 'src/MCPilotUI.App/MCPilotUI.App.csproj' -Encoding UTF8
+          $projVersion = ($csproj.Project.PropertyGroup.Version | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1).Trim()
+          if ($projVersion -ne $tagVersion) {
+            throw "Release tag '$tag' does not match <Version>$projVersion</Version> in src/MCPilotUI.App/MCPilotUI.App.csproj."
+          }
+
+      - name: Extract and validate release notes from CHANGELOG.md
+        id: changelog
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          $raw = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
+          $pattern = "(?ms)^## \[$([regex]::Escape($version))\]\s*-\s*\d{4}-\d{2}-\d{2}\s*\r?\n(.*?)(?=^## \[|\z)"
+          $match = [regex]::Match($raw, $pattern)
+          if (-not $match.Success) {
+            throw "Section '## [$version] - YYYY-MM-DD' not found in CHANGELOG.md."
+          }
+          $sectionBody = $match.Groups[1].Value.Trim()
+          if ([string]::IsNullOrWhiteSpace($sectionBody)) {
+            throw "CHANGELOG section for v$version is empty."
+          }
+          $lines = $sectionBody -split "\r?\n"
+          $headline = ($lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1).Trim()
+          if ([string]::IsNullOrWhiteSpace($headline) -or $headline.StartsWith('#') -or $headline.StartsWith('-')) {
+            throw "CHANGELOG section for v$version must start with a single-line headline (<= 80 chars)."
+          }
+          if ($headline.Length -gt 80) {
+            throw "CHANGELOG headline for v$version exceeds 80 characters ($($headline.Length))."
+          }
+          [System.IO.File]::WriteAllText('RELEASE_NOTES.md', $sectionBody + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          "headline=$headline" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore, Build and Test
+        run: |
+          dotnet restore MCPilotUI.sln
+          dotnet build MCPilotUI.sln -c Release --no-restore --nologo
+          dotnet test MCPilotUI.sln -c Release --no-build --verbosity normal
+
+      - name: Publish portable exe, zip and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          ./scripts/publish.ps1 -SelfContained
+
+          $exePath = 'dist/win-x64/MCPilotUI.exe'
+          $proc = Start-Process -FilePath $exePath -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "Published binary failed --self-test with exit code $($proc.ExitCode)."
+          }
+
+          $zipName = "MCPilotUI-$tag-win-x64-portable.zip"
+          $zipPath = "dist/win-x64/$zipName"
+          $stageDir = 'dist/zip_stage'
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'MCPilotUI.exe')
+          Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stageDir 'README.md')
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE')
+          Copy-Item -LiteralPath 'CHANGELOG.md' -Destination (Join-Path $stageDir 'CHANGELOG.md')
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -LiteralPath $stageDir -Recurse -Force
+
+          $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$zipHash  $zipName`n", $utf8NoBom)
+          [System.IO.File]::WriteAllText("dist/win-x64/SHA256SUMS.txt", "$exeHash  MCPilotUI.exe`n$zipHash  $zipName`n", $utf8NoBom)
+
+      - name: Prepare optional per-version changelog attachment
+        id: files
+        shell: pwsh
+        run: |
+          $version = '${{ steps.changelog.outputs.version }}'
+          $fileList = @(
+            'dist/win-x64/MCPilotUI.exe',
+            'dist/win-x64/MCPilotUI.exe.sha256',
+            'dist/win-x64/MCPilotUI-*-win-x64-portable.zip',
+            'dist/win-x64/MCPilotUI-*-win-x64-portable.zip.sha256',
+            'dist/win-x64/SHA256SUMS.txt'
+          )
+          $perVer = "CHANGELOG_v$version.md"
+          if (Test-Path -LiteralPath $perVer) {
+            $fileList += $perVer
+          }
+          "release_files<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          ($fileList -join "`n") | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MCPilotUI ${{ github.ref_name }} — ${{ steps.changelog.outputs.headline }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          draft: false
+          prerelease: false
+          files: ${{ steps.files.outputs.release_files }}
+          fail_on_unmatched_files: true

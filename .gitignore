@@ -1,0 +1,21 @@
+# .NET / Avalonia build outputs
+bin/
+obj/
+dist/
+*.user
+*.suo
+.vs/
+
+# Portable runtime data (contains settings.json with secrets)
+data/
+
+# Secrets and local config
+.env
+.env.*
+settings.json
+*.db
+*.db-*
+
+# OS / editor
+.DS_Store
+Thumbs.db
