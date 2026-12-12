@@ -116,8 +116,11 @@ public static class AppUpdateService
         }
     }
 
-    /// <summary>Mengunduh binary baru lalu menjadwalkan swap & restart setelah proses keluar.</summary>
-    public static async Task<(bool Ok, string Message)> DownloadAndScheduleRestartAsync(
+    /// <summary>Mengunduh binary baru dan memverifikasi SHA-256-nya, lalu
+    /// men-stage ke &lt;exe&gt;.new. TIDAK menjadwalkan swap/restart: pemanggil
+    /// harus menghentikan proses anak dulu (StopAllCoreAsync), baru memanggil
+    /// ScheduleRestart().</summary>
+    public static async Task<(bool Ok, string Message, string? StagedExe)> DownloadAndVerifyUpdateAsync(
         string downloadUrl,
         string latestTag,
         IProgress<double>? progress = null,
@@ -127,13 +130,13 @@ public static class AppUpdateService
         var currentExe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
         {
-            return (false, "Could not locate running executable path.");
+            return (false, "Could not locate running executable path.", null);
         }
 
         var exeName = Path.GetFileName(currentExe);
         if (exeName.Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
         {
-            return (false, "Self-update only runs from published portable MCPilotUI.exe (not dotnet run).");
+            return (false, "Self-update only runs from published portable MCPilotUI.exe (not dotnet run).", null);
         }
 
         var appDir = Path.GetDirectoryName(currentExe)!;
@@ -172,7 +175,7 @@ public static class AppUpdateService
             if (!info.Exists || info.Length < 1024 * 100)
             {
                 TryDelete(tempPart);
-                return (false, "Downloaded update file looks incomplete or corrupted.");
+                return (false, "Downloaded update file looks incomplete or corrupted.", null);
             }
 
             // Verify SHA-256 before staging the swap: the release publishes
@@ -189,13 +192,13 @@ public static class AppUpdateService
             catch (Exception ex)
             {
                 TryDelete(tempPart);
-                return (false, "Could not download the SHA-256 checksum file for this update: " + ex.Message + " Update was not installed.");
+                return (false, "Could not download the SHA-256 checksum file for this update: " + ex.Message + " Update was not installed.", null);
             }
 
             if (expectedHash.Length != 64 || expectedHash.Any(c => !Uri.IsHexDigit(c)))
             {
                 TryDelete(tempPart);
-                return (false, "The SHA-256 checksum file for this update is invalid. Update was not installed.");
+                return (false, "The SHA-256 checksum file for this update is invalid. Update was not installed.", null);
             }
 
             string actualHash;
@@ -209,86 +212,116 @@ public static class AppUpdateService
             if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
             {
                 TryDelete(tempPart);
-                return (false, "Downloaded update failed SHA-256 verification (checksum mismatch). Update was not installed.");
+                return (false, "Downloaded update failed SHA-256 verification (checksum mismatch). Update was not installed.", null);
             }
 
             progress?.Report(100.0);
             File.Move(tempPart, stagedExe, overwrite: true);
-
-            var pid = Environment.ProcessId;
-            var backupExe = currentExe + ".old";
-            // Script lives in the portable Downloads folder (data\), not %TEMP%:
-            // the update must not depend on the system temp folder.
-            Directory.CreateDirectory(PortablePaths.DownloadsDir);
-            var scriptPath = Path.Combine(PortablePaths.DownloadsDir, $"mcpilotui-update-{pid}.cmd");
-            // Batch-escape '%': a path containing '%' would otherwise be read
-            // as a batch variable.
-            static string BatchEscape(string value) => value.Replace("%", "%%");
-            var script = $"""
-                @echo off
-                chcp 65001 >NUL
-                setlocal
-                set "PID={pid}"
-                set "TARGET={BatchEscape(currentExe)}"
-                set "STAGED={BatchEscape(stagedExe)}"
-                set "BACKUP={BatchEscape(backupExe)}"
-
-                set /a WAIT_TRIES=0
-                :wait_exit
-                set /a WAIT_TRIES+=1
-                if %WAIT_TRIES% GEQ 60 goto swap_exe
-                tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
-                if not errorlevel 1 (
-                  ping -n 2 127.0.0.1 >NUL
-                  goto wait_exit
-                )
-
-                set /a TRIES=0
-                if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
-                :swap_exe
-                set /a TRIES+=1
-                if exist "%TARGET%" move /Y "%TARGET%" "%BACKUP%" >NUL 2>&1
-                move /Y "%STAGED%" "%TARGET%" >NUL 2>&1
-                if errorlevel 1 (
-                  if %TRIES% LSS 20 (
-                    ping -n 2 127.0.0.1 >NUL
-                    goto swap_exe
-                  )
-                  if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >NUL 2>&1
-                  goto cleanup
-                )
-
-                if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
-                start "" "%TARGET%"
-
-                :cleanup
-                del /F /Q "%~f0" >NUL 2>&1
-                """;
-
-            await File.WriteAllTextAsync(scriptPath, script, ct);
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                WorkingDirectory = appDir,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                ArgumentList = { "/c", scriptPath },
-            };
-            Process.Start(startInfo);
-            return (true, $"Update {latestTag} staged. Restarting MCPilotUI...");
+            return (true, $"Update {latestTag} downloaded and SHA-256 verified - ready to restart.", stagedExe);
         }
         catch (OperationCanceledException)
         {
             TryDelete(tempPart);
             TryDelete(stagedExe);
-            return (false, "Update download cancelled.");
+            return (false, "Update download cancelled.", null);
         }
         catch (Exception ex)
         {
             TryDelete(tempPart);
             TryDelete(stagedExe);
-            return (false, $"Update failed: {ex.Message}");
+            return (false, $"Update failed: {ex.Message}", null);
+        }
+    }
+
+    /// <summary>Writes the swap script and starts it. MUST only be called
+    /// after the child processes are stopped (UpdateAndRestartAsync calls
+    /// StopAllCoreAsync first): the script waits for this process to exit
+    /// and then swaps the exe. Returns false when the staged exe or the
+    /// running exe cannot be located.</summary>
+    public static (bool Ok, string Message) ScheduleRestart(string stagedExe)
+    {
+        var currentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
+        {
+            return (false, "Could not locate running executable path.");
+        }
+
+        if (string.IsNullOrWhiteSpace(stagedExe) || !File.Exists(stagedExe))
+        {
+            return (false, "Staged update file not found - update was not installed.");
+        }
+
+        var pid = Environment.ProcessId;
+        var backupExe = currentExe + ".old";
+        // Script lives in the portable Downloads folder (data\), not %TEMP%:
+        // the update must not depend on the system temp folder.
+        Directory.CreateDirectory(PortablePaths.DownloadsDir);
+        var scriptPath = Path.Combine(PortablePaths.DownloadsDir, $"mcpilotui-update-{pid}.cmd");
+        // Batch-escape '%': a path containing '%' would otherwise be read
+        // as a batch variable.
+        static string BatchEscape(string value) => value.Replace("%", "%%");
+        var script = $"""
+            @echo off
+            chcp 65001 >NUL
+            setlocal
+            set "PID={pid}"
+            set "TARGET={BatchEscape(currentExe)}"
+            set "STAGED={BatchEscape(stagedExe)}"
+            set "BACKUP={BatchEscape(backupExe)}"
+
+            set /a WAIT_TRIES=0
+            :wait_exit
+            set /a WAIT_TRIES+=1
+            REM Bila proses lama tidak kunjung keluar, batalkan update dengan
+            REM aman (goto cleanup) — jangan paksa swap: move pada exe yang
+            REM masih berjalan bisa meluncurkan instance baru yang langsung
+            REM gugur oleh single-instance mutex.
+            if %WAIT_TRIES% GEQ 60 goto cleanup
+            tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
+            if not errorlevel 1 (
+              ping -n 2 127.0.0.1 >NUL
+              goto wait_exit
+            )
+
+            set /a TRIES=0
+            if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
+            :swap_exe
+            set /a TRIES+=1
+            if exist "%TARGET%" move /Y "%TARGET%" "%BACKUP%" >NUL 2>&1
+            move /Y "%STAGED%" "%TARGET%" >NUL 2>&1
+            if errorlevel 1 (
+              if %TRIES% LSS 20 (
+                ping -n 2 127.0.0.1 >NUL
+                goto swap_exe
+              )
+              if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >NUL 2>&1
+              goto cleanup
+            )
+
+            if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
+            start "" "%TARGET%"
+
+            :cleanup
+            del /F /Q "%~f0" >NUL 2>&1
+            """;
+
+        try
+        {
+            File.WriteAllText(scriptPath, script);
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                WorkingDirectory = Path.GetDirectoryName(currentExe)!,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                ArgumentList = { "/c", scriptPath },
+            };
+            Process.Start(startInfo);
+            return (true, "Update staged. Restarting MCPilotUI...");
+        }
+        catch (Exception ex)
+        {
+            return (false, "Could not schedule the update restart: " + ex.Message);
         }
     }
 

@@ -520,5 +520,158 @@ public sealed class CoreServicesTests : IDisposable
         Assert.Throws<ArgumentOutOfRangeException>(() => FrpService.BuildFrpcConfig("10.0.0.1", 0, "abc123", "mcp", 8787));
         Assert.Throws<ArgumentOutOfRangeException>(() => FrpService.BuildFrpcConfig("10.0.0.1", 7000, "abc123", "mcp", 70000));
     }
+
+    [Fact]
+    public void FrpService_FrpChecksumsUrlUsesOfficialSha256FileName()
+    {
+        // Review fix round 5 (kritis): frp_{version}_checksums.txt tidak ada
+        // (HTTP 404); nama resmi adalah frp_sha256_checksums.txt.
+        Assert.Equal(
+            "https://github.com/fatedier/frp/releases/download/v0.72.1/frp_sha256_checksums.txt",
+            FrpService.FrpChecksumsUrl);
+        Assert.Equal("frp_sha256_checksums.txt", Path.GetFileName(FrpService.FrpChecksumsUrl));
+    }
+
+    [Fact]
+    public void PortableToolsService_ParseFrpChecksumTextHandlesBomAndAsterisk()
+    {
+        // Format resmi sha256sum: "<hash>  <file>" (dua spasi); beberapa
+        // mirror memakai "*<file>" (mode biner) dan file bisa diawali BOM.
+        const string hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        var withBom = "\uFEFF" + hash + "  frp_0.72.1_windows_amd64.zip\n";
+        Assert.Equal(hash, PortableToolsService.ParseFrpChecksumText(withBom, "frp_0.72.1_windows_amd64.zip"));
+
+        var withAsterisk = hash + " *frp_0.72.1_windows_amd64.zip\n";
+        Assert.Equal(hash, PortableToolsService.ParseFrpChecksumText(withAsterisk, "frp_0.72.1_windows_amd64.zip"));
+
+        Assert.Null(PortableToolsService.ParseFrpChecksumText(withBom, "frp_0.72.1_linux_amd64.tar.gz"));
+        Assert.Null(PortableToolsService.ParseFrpChecksumText(null, "frp_0.72.1_windows_amd64.zip"));
+    }
+
+    [Fact]
+    public void CloudflareService_ResolveCredentialsFullPathResolvesRelative()
+    {
+        // Review fix round 5 (kritis): config menyimpan credentials-file
+        // relatif terhadap data\cloudflared; resolve harus menghasilkan full
+        // path agar --credentials-file tidak bergantung pada CWD cloudflared.
+        var tunnelId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        var domain = string.Concat("mcp", ".", "example", ".", "test");
+        Directory.CreateDirectory(PortablePaths.CloudflaredDir);
+        var credsPath = Path.Combine(PortablePaths.CloudflaredDir, tunnelId + ".json");
+        File.WriteAllText(credsPath, """{"AccountTag":"acc-123456","TunnelID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}""");
+        File.WriteAllText(PortablePaths.CloudflaredCertPath, "dummy-cert");
+        CloudflareService.WriteTunnelConfig("mcp-local", domain, 8787, credsPath, tunnelId);
+
+        var resolved = CloudflareService.ResolveCredentialsFullPath();
+        Assert.Equal(credsPath, resolved);
+        Assert.True(Path.IsPathRooted(resolved));
+
+        // Path absolut di luar folder portable tetap absolut (tidak diubah).
+        var outsideDir = Path.Combine(_tempRoot, "other");
+        Directory.CreateDirectory(outsideDir);
+        var outsideCreds = Path.Combine(outsideDir, tunnelId + ".json");
+        File.WriteAllText(outsideCreds, """{"AccountTag":"acc-123456","TunnelID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}""");
+        CloudflareService.WriteTunnelConfig("mcp-local", domain, 8787, outsideCreds, tunnelId);
+        Assert.Equal(outsideCreds, CloudflareService.ResolveCredentialsFullPath());
+    }
+
+    [Fact]
+    public async Task ProcessRunner_CheckPublicHealthAsyncRejectsOversizedBody()
+    {
+        // Review fix round 5 (rendah): body > 64 KB harus ditolak tanpa
+        // di-buffer seluruhnya. Server menelan error tulis (klien menutup
+        // koneksi begitu batas 64 KB terlampaui).
+        Assert.False(await CheckPublicHealthAgainstLargeBodyAsync(70 * 1024));
+        Assert.False(await CheckPublicHealthAgainstLargeBodyAsync(64 * 1024 + 1));
+        Assert.True(await CheckPublicHealthAgainstBodyAsync("{\"status\": \"ok\"}"));
+    }
+
+    private static async Task<bool> CheckPublicHealthAgainstLargeBodyAsync(int bodyLength)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serve = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var buffer = new byte[4096];
+                _ = await stream.ReadAsync(buffer);
+                var header = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                    bodyLength + "\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(header);
+                var chunk = new byte[8192];
+                Array.Fill(chunk, (byte)'x');
+                var remaining = bodyLength;
+                while (remaining > 0)
+                {
+                    var n = Math.Min(chunk.Length, remaining);
+                    await stream.WriteAsync(chunk.AsMemory(0, n));
+                    remaining -= n;
+                }
+            }
+            catch
+            {
+                // Klien menutup koneksi setelah batas 64 KB — diharapkan.
+            }
+        });
+        try
+        {
+            return await ProcessRunner.CheckPublicHealthAsync($"http://127.0.0.1:{port}");
+        }
+        finally
+        {
+            listener.Stop();
+            await serve;
+        }
+    }
+
+    [Fact]
+    public async Task PortableToolsService_DownloadFileAsyncRejectsTruncatedBody()
+    {
+        // Review fix round 5 (rendah): Content-Length 1000 tapi server hanya
+        // mengirim 100 byte lalu menutup koneksi — file tujuan dan .downloading
+        // tidak boleh tertinggal. HttpClient melempar HttpIOException untuk
+        // respons yang berakhir prematur; cek Content-Length di DownloadFileAsync
+        // tetap ada sebagai pertahanan bila stream berakhir bersih (EOF).
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serve = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                await using var stream = client.GetStream();
+                var buffer = new byte[4096];
+                _ = await stream.ReadAsync(buffer);
+                var header = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(header);
+                await stream.WriteAsync(new byte[100]);
+            }
+            catch
+            {
+                // Abaikan: klien boleh menutup lebih dulu.
+            }
+        });
+        var destination = Path.Combine(_tempRoot, "downloads", "truncated.bin");
+        try
+        {
+            var service = new PortableToolsService();
+            await Assert.ThrowsAsync<System.Net.Http.HttpIOException>(() =>
+                service.DownloadFileAsync($"http://127.0.0.1:{port}/truncated.bin", destination, "truncated.bin", progress: null, CancellationToken.None));
+            Assert.False(File.Exists(destination));
+            Assert.False(File.Exists(destination + ".downloading"));
+        }
+        finally
+        {
+            listener.Stop();
+            await serve;
+        }
+    }
 }
 

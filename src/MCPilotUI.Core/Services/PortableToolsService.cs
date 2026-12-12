@@ -127,24 +127,15 @@ public sealed class PortableToolsService
     }
 
     /// <summary>Verifies a downloaded frp zip against the official SHA-256
-    /// checksums published by the frp project (frp_{version}_checksums.txt).</summary>
-    public async Task<(bool Ok, string Detail)> VerifyFrpZipChecksumAsync(string zipPath)
+    /// checksums published by the frp project (frp_sha256_checksums.txt —
+    /// NOTE: no version in the file name; frp_{version}_checksums.txt
+    /// does not exist and returns HTTP 404).</summary>
+    public async Task<(bool Ok, string Detail)> VerifyFrpZipChecksumAsync(string zipPath, CancellationToken token = default)
     {
         try
         {
-            var checksumsUrl = $"https://github.com/fatedier/frp/releases/download/v{FrpService.FrpVersion}/frp_{FrpService.FrpVersion}_checksums.txt";
-            var text = await Http.GetStringAsync(checksumsUrl);
-            string? expected = null;
-            foreach (var line in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-            {
-                var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2 && string.Equals(parts[1].Trim(), FrpService.FrpZipFileName, StringComparison.OrdinalIgnoreCase))
-                {
-                    expected = parts[0].Trim().ToLowerInvariant();
-                    break;
-                }
-            }
-
+            var text = await Http.GetStringAsync(FrpService.FrpChecksumsUrl, token);
+            var expected = ParseFrpChecksumText(text, FrpService.FrpZipFileName);
             if (expected is null)
             {
                 return (false, "frp checksum file does not list " + FrpService.FrpZipFileName + ".");
@@ -152,15 +143,42 @@ public sealed class PortableToolsService
 
             await using var stream = File.OpenRead(zipPath);
             using var sha = System.Security.Cryptography.SHA256.Create();
-            var hash = Convert.ToHexString(await sha.ComputeHashAsync(stream)).ToLowerInvariant();
+            var hash = Convert.ToHexString(await sha.ComputeHashAsync(stream, token)).ToLowerInvariant();
             return hash == expected
                 ? (true, "frp zip SHA-256 verified.")
                 : (false, "frp zip SHA-256 mismatch - download may be corrupted.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
             return (false, "frp zip checksum verification failed: " + ex.Message);
         }
+    }
+
+    /// <summary>Extracts the expected SHA-256 hash for a zip file from the
+    /// frp checksums file (testable without a network call). Handles the
+    /// sha256sum format ("&lt;hash&gt;  &lt;file&gt;" or "&lt;hash&gt; *&lt;file&gt;")
+    /// and strips a leading BOM (U+FEFF) that Trim() alone does not remove.</summary>
+    public static string? ParseFrpChecksumText(string? text, string zipFileName)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        foreach (var line in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && string.Equals(parts[1].Trim().TrimStart('*'), zipFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                return parts[0].Trim().TrimStart('\uFEFF').ToLowerInvariant();
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Mengunduh file dengan laporan progres (ukuran, persen, kecepatan, ETA).
@@ -176,48 +194,70 @@ public sealed class PortableToolsService
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         var tempPath = destination + ".downloading";
-        using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
-        response.EnsureSuccessStatusCode();
-
-        var total = response.Content.Headers.ContentLength ?? -1;
-        await using var stream = await response.Content.ReadAsStreamAsync(token);
-        await using var file = File.Create(tempPath);
-
-        var buffer = new byte[81920];
-        long read = 0;
-        var started = DateTime.UtcNow;
-        var lastReport = DateTime.MinValue;
-
-        void Report(bool force = false)
+        try
         {
-            var now = DateTime.UtcNow;
-            if (!force && (now - lastReport).TotalMilliseconds < 250)
+            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
+            response.EnsureSuccessStatusCode();
+
+            var total = response.Content.Headers.ContentLength ?? -1;
+            await using var stream = await response.Content.ReadAsStreamAsync(token);
+            await using var file = File.Create(tempPath);
+
+            var buffer = new byte[81920];
+            long read = 0;
+            var started = DateTime.UtcNow;
+            var lastReport = DateTime.MinValue;
+
+            void Report(bool force = false)
             {
-                return;
+                var now = DateTime.UtcNow;
+                if (!force && (now - lastReport).TotalMilliseconds < 250)
+                {
+                    return;
+                }
+
+                lastReport = now;
+                var elapsed = Math.Max((now - started).TotalSeconds, 0.01);
+                var speed = read / elapsed;
+                var percent = total > 0 ? (double)read / total : -1;
+                var eta = total > 0 && speed > 0 ? (total - read) / speed : -1;
+                progress?.Report(new DownloadProgress(fileName, total, read, percent, speed, eta));
             }
 
-            lastReport = now;
-            var elapsed = Math.Max((now - started).TotalSeconds, 0.01);
-            var speed = read / elapsed;
-            var percent = total > 0 ? (double)read / total : -1;
-            var eta = total > 0 && speed > 0 ? (total - read) / speed : -1;
-            progress?.Report(new DownloadProgress(fileName, total, read, percent, speed, eta));
-        }
+            Report(force: true);
+            int n;
+            while ((n = await stream.ReadAsync(buffer, token)) > 0)
+            {
+                await file.WriteAsync(buffer.AsMemory(0, n), token);
+                read += n;
+                Report();
+            }
 
-        Report(force: true);
-        int n;
-        while ((n = await stream.ReadAsync(buffer, token)) > 0)
+            Report(force: true);
+            // Close the temp file before moving it: on Windows a move of an
+            // open file fails with an IOException.
+            await file.DisposeAsync();
+            // Tolak file terpotong: koneksi yang putus bersih sebelum
+            // Content-Length tercapai tidak boleh menghasilkan file target.
+            if (total > 0 && read != total)
+            {
+                TryDeleteFile(tempPath);
+                throw new InvalidDataException($"Download incomplete: received {read} of {total} bytes for {fileName}.");
+            }
+
+            File.Move(tempPath, destination, overwrite: true);
+        }
+        catch (OperationCanceledException)
         {
-            await file.WriteAsync(buffer.AsMemory(0, n), token);
-            read += n;
-            Report();
+            // Batal/error: jangan sisakan file .downloading setengah jadi.
+            TryDeleteFile(tempPath);
+            throw;
         }
-
-        Report(force: true);
-        // Close the temp file before moving it: on Windows a move of an
-        // open file fails with an IOException.
-        await file.DisposeAsync();
-        File.Move(tempPath, destination, overwrite: true);
+        catch (Exception)
+        {
+            TryDeleteFile(tempPath);
+            throw;
+        }
     }
 
     /// <summary>Menentukan versi Node.js 22.x terbaru dari index resmi, fallback ke versi ter-pin.</summary>
@@ -410,7 +450,7 @@ public sealed class PortableToolsService
             return (false, "frpc download failed: " + ex.Message);
         }
 
-        var (checksumOk, checksumDetail) = await VerifyFrpZipChecksumAsync(zipPath);
+        var (checksumOk, checksumDetail) = await VerifyFrpZipChecksumAsync(zipPath, token);
         if (!checksumOk)
         {
             TryDeleteFile(zipPath);

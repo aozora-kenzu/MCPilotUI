@@ -14,6 +14,12 @@ namespace MCPilotUI.Core.Services;
 public static class FrpService
 {
     public const string FrpVersion = "0.72.1";
+
+    /// <summary>Official SHA-256 checksums file for the frp release.
+    /// NOTE: the asset is named frp_sha256_checksums.txt (no version in the
+    /// name) — frp_{version}_checksums.txt does not exist and returns 404.</summary>
+    public const string FrpChecksumsUrl =
+        $"https://github.com/fatedier/frp/releases/download/v{FrpVersion}/frp_sha256_checksums.txt";
     public const string FrpDownloadUrl =
         $"https://github.com/fatedier/frp/releases/download/v{FrpVersion}/frp_{FrpVersion}_windows_amd64.zip";
     public const string FrpZipFileName = $"frp_{FrpVersion}_windows_amd64.zip";

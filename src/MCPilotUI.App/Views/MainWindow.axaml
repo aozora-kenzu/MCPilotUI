@@ -242,13 +242,13 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                      <Button Classes="btn good" Command="{Binding StartMcpCommand}" IsEnabled="{Binding !IsMcpRunning}">
+                      <Button Classes="btn good" Command="{Binding StartMcpCommand}" IsEnabled="{Binding CanStartMcp}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                           <Path Classes="ico" Data="{StaticResource IconPlay}" />
                           <TextBlock Text="Start MCP" VerticalAlignment="Center" />
                         </StackPanel>
                       </Button>
-                      <Button Classes="btn danger" Command="{Binding StopMcpCommand}" IsEnabled="{Binding IsMcpRunning}">
+                      <Button Classes="btn danger" Command="{Binding StopMcpCommand}" IsEnabled="{Binding CanStopMcp}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                           <Path Classes="ico" Data="{StaticResource IconStop}" />
                           <TextBlock Text="Stop MCP" VerticalAlignment="Center" />

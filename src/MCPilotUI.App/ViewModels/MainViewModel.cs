@@ -35,6 +35,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private int _cloudflareFailStreak;
     private int _frpFailStreak;
     private int _cloudflareOkStreak;
+
+    // Quick Tunnel warm-up: jumlah tick (tiap 5 detik) sejak Quick Tunnel
+    // berjalan tanpa URL. Maksimal 6 tick (~30 detik) — setelah itu URL
+    // yang tidak kunjung muncul dihitung sebagai gagal, bukan menunggu
+    // selamanya. Di-reset saat URL muncul / streak di-reset.
+    private int _cloudflareWarmupTicks;
     private int _frpOkStreak; 
     private string _activeTunnel = "Cloudflare"; // "Cloudflare" or "Frp" — only used in Fallback mode.
 
@@ -605,7 +611,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public string ActiveTunnelUrl => TunnelMode switch
     {
         "Frp" => FrpUrl,
-        "Both" => TunnelUrl,
+        // Both: pilih tunnel yang memang berjalan — bila Cloudflare mati
+        // dan hanya frp yang jalan, jangan kembalikan URL Cloudflare mati.
+        "Both" => IsTunnelRunning ? TunnelUrl : IsFrpRunning ? FrpUrl : TunnelUrl,
         "Fallback" => _activeTunnel == "Frp" ? FrpUrl : TunnelUrl,
         _ => TunnelUrl,
     };
@@ -708,7 +716,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await StartMcpCoreAsync();
+        // Lock IsBusy for the whole operation (like StartAllAsync): a fast
+        // double-click or a tray-menu click during the start delay must not
+        // start two processes.
+        IsBusy = true;
+        try
+        {
+            await StartMcpCoreAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
     private async Task StartMcpCoreAsync()
@@ -732,6 +751,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (strayKilled > 0)
         {
             AppendLog("MCP", $"Cleaned up {strayKilled} stray node process(es) before starting.", "MCP");
+        }
+
+        // Shutdown bisa terjadi saat sweep berjalan: cek ulang sebelum spawn,
+        // jangan biarkan proses baru lahir setelah Shutdown().
+        if (_disposed)
+        {
+            return;
         }
 
         AppendLog("MCP", $"Starting node src/server.mjs in {RepoPath} (port {McpPort})...", "MCP");
@@ -768,7 +794,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await StopMcpCoreAsync();
+        // Lock IsBusy for the whole operation (like StopAllAsync): a fast
+        // double-click or a tray-menu click must not run two stops at once.
+        IsBusy = true;
+        try
+        {
+            await StopMcpCoreAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
     private async Task StopMcpCoreAsync()
@@ -826,7 +862,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await StartTunnelCoreAsync();
+        // Lock IsBusy for the whole operation (like StartAllAsync): a fast
+        // double-click or a tray-menu click during the stray-process sweep
+        // must not start two cloudflared processes.
+        IsBusy = true;
+        try
+        {
+            await StartTunnelCoreAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
     private async Task StartTunnelCoreAsync()
@@ -861,6 +908,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppendLog("Tunnel", $"Cleaned up {strayKilled} stray cloudflared process(es) before starting.", "Tunnel");
         }
 
+        // Shutdown bisa terjadi saat sweep berjalan: cek ulang sebelum spawn,
+        // jangan biarkan proses baru lahir setelah Shutdown().
+        if (_disposed)
+        {
+            return;
+        }
+
         // ArgumentList (not a hand-built Arguments string): the tunnel target
         // is user input and must not be able to escape a closing quote.
         var tunnelArgs = new List<string>();
@@ -881,6 +935,19 @@ public partial class MainViewModel : ObservableObject, IDisposable
             // ValidateConfig() gagal, jadi config selalu ada di titik ini.
             tunnelArgs.AddRange(CloudflareService.ConfigArgsList());
             tunnelArgs.AddRange(CloudflareService.OriginCertArgsList());
+            // credentials-file di config.yml ditulis relatif terhadap
+            // data\cloudflared (portabilitas), tapi cloudflared me-resolve
+            // path relatif terhadap working directory proses (data\).
+            // Kirim full path via --credentials-file agar start Named Tunnel
+            // tidak bergantung pada CWD dan tidak gagal saat config baru
+            // dibuat lewat Setup (yang menulis path relatif).
+            var credsFullPath = CloudflareService.ResolveCredentialsFullPath();
+            if (!string.IsNullOrWhiteSpace(credsFullPath))
+            {
+                tunnelArgs.Add("--credentials-file");
+                tunnelArgs.Add(credsFullPath);
+            }
+
             tunnelArgs.Add("tunnel");
             tunnelArgs.Add("run");
             tunnelArgs.Add(tunnelTarget);
@@ -938,7 +1005,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await StopTunnelCoreAsync();
+        // Lock IsBusy for the whole operation (like StopAllAsync): a fast
+        // double-click or a tray-menu click must not run two stops at once.
+        IsBusy = true;
+        try
+        {
+            await StopTunnelCoreAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
     private async Task StopTunnelCoreAsync()
@@ -990,7 +1067,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await StartFrpCoreAsync();
+        // Lock IsBusy for the whole operation (like StartAllAsync): a fast
+        // double-click or a tray-menu click during the stray-process sweep
+        // must not start two frpc processes.
+        IsBusy = true;
+        try
+        {
+            await StartFrpCoreAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
     private async Task StartFrpCoreAsync()
@@ -1036,6 +1124,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppendLog("Tunnel", $"Cleaned up {strayKilled} stray frpc process(es) before starting.", "Tunnel");
         }
 
+        // Shutdown bisa terjadi saat sweep berjalan: cek ulang sebelum spawn,
+        // jangan biarkan proses baru lahir setelah Shutdown().
+        if (_disposed)
+        {
+            return;
+        }
+
         try
         {
             FrpService.BuildFrpcConfig(FrpServerAddr, frpPort, FrpToken, FrpSubdomain, McpPort);
@@ -1075,7 +1170,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        await StopFrpCoreAsync();
+        // Lock IsBusy for the whole operation (like StopAllAsync): a fast
+        // double-click or a tray-menu click must not run two stops at once.
+        IsBusy = true;
+        try
+        {
+            await StopFrpCoreAsync();
+        }
+        finally
+        {
+            IsBusy = false;
+        }
     }
 
     private async Task StopFrpCoreAsync()
@@ -1199,18 +1304,29 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         // Combined tunnel status for the Control Center and the status bar
         // (mode-aware, not Cloudflare-only).
+        // Fallback: OverallTunnelStatusText harus berbeda dari ActiveTunnelText
+        // (Control Center menampilkan keduanya berurutan) — format ringkas
+        // "Fallback: <aktif> ..." dengan status standby-nya sendiri.
         OverallTunnelStatusText = TunnelMode switch
         {
             "Frp" => "frp: " + FrpStatusText,
             "Both" => $"Cloudflare: {TunnelStatusText} · frp: {FrpStatusText}",
-            "Fallback" => ActiveTunnelText,
+            "Fallback" => "Fallback: " + _activeTunnel + (IsTunnelRunning && IsFrpRunning
+                ? " active, standby ready"
+                : !IsTunnelRunning && !IsFrpRunning
+                    ? " (not running)"
+                    : !activeRunning
+                        ? " (active not running - standby ready)"
+                        : " (standby not running)"),
             _ => "Cloudflare: " + TunnelStatusText,
         };
         OverallTunnelStatusBrush = TunnelMode switch
         {
             "Frp" => FrpStatusBrush,
             "Both" => IsTunnelRunning || IsFrpRunning ? GreenBrush : RedBrush,
-            "Fallback" => activeRunning ? GreenBrush : OrangeBrush,
+            // Kedua tunnel berhenti = merah (konsisten dengan mode lain);
+            // aktif mati tapi standby hidup = oranye (peringatan).
+            "Fallback" => !IsTunnelRunning && !IsFrpRunning ? RedBrush : activeRunning ? GreenBrush : OrangeBrush,
             _ => TunnelStatusBrush,
         };
         OnPropertyChanged(nameof(ActiveTunnelUrl));
@@ -1295,6 +1411,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _frpFailStreak = 0;
         _cloudflareOkStreak = 0;
         _frpOkStreak = 0;
+        _cloudflareWarmupTicks = 0;
         // A new generation invalidates any probe results still in flight
         // (CheckFallbackAsync discards them after the await).
         _fallbackGeneration++;
@@ -1354,10 +1471,27 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        // Quick Tunnel still waiting for its URL is NOT a failure: the probe
-        // was skipped above, so leave the Cloudflare streaks untouched
-        // instead of counting a warm-up state as a failed health check.
-        var cloudflareWaitingForUrl = !UseNamedTunnel && !cloudflareProbe;
+        // Quick Tunnel still waiting for its URL is NOT a failure — but only
+        // for a bounded warm-up (max 6 ticks, ~30 detik): a Quick Tunnel
+        // that never produces a URL must start counting as failed instead
+        // of waiting forever. A dead tunnel process is NOT waiting
+        // (IsTunnelRunning is false), so its fail streak rises normally
+        // and the "Both tunnels are unreachable" warning can fire.
+        var cloudflareWaitingForUrl = IsTunnelRunning && !UseNamedTunnel
+            && !cloudflareBase.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        if (cloudflareWaitingForUrl)
+        {
+            _cloudflareWarmupTicks++;
+            if (_cloudflareWarmupTicks > 6)
+            {
+                cloudflareWaitingForUrl = false;
+            }
+        }
+        else
+        {
+            _cloudflareWarmupTicks = 0;
+        }
+
         if (!cloudflareWaitingForUrl)
         {
             _cloudflareFailStreak = cloudflareOk ? 0 : _cloudflareFailStreak + 1;
@@ -2022,9 +2156,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        // Do not schedule the swap while another operation (Start/Stop All)
-        // is in flight: StopAllAsync would return early on the IsBusy guard
-        // and the swap script could run while child processes are still up.
+        // Do not run an update while another operation (Start/Stop All)
+        // is in flight: StopAllCoreAsync has no IsBusy guard, so a
+        // concurrent Start could respawn children during the swap.
         if (IsBusy)
         {
             ShowToast("Another operation is in progress - try the update again in a moment.");
@@ -2032,6 +2166,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         IsDownloadingUpdate = true;
+        // Lock IsBusy for the whole update (download + verify + stop +
+        // schedule): Start/Stop buttons must stay disabled meanwhile.
+        IsBusy = true;
         UpdateProgress = 0;
         UpdateStatusText = $"Downloading MCPilotUI {LatestVersionTag}...";
         try
@@ -2042,29 +2179,43 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 UpdateStatusText = $"Downloading MCPilotUI {LatestVersionTag}... {pct:0}%";
             });
 
-            var (ok, msg) = await AppUpdateService.DownloadAndScheduleRestartAsync(
+            // 1) Download + verifikasi SHA-256 dulu — belum ada .cmd yang
+            // dijadwalkan di tahap ini.
+            var (ok, msg, stagedExe) = await AppUpdateService.DownloadAndVerifyUpdateAsync(
                 LatestDownloadUrl,
                 LatestVersionTag,
                 progress,
                 sha256Url: _latestSha256Url);
             UpdateStatusText = msg;
             AppendLog("Update", msg, "App");
-            if (!ok)
+            if (!ok || string.IsNullOrWhiteSpace(stagedExe))
             {
                 ShowToast(msg);
                 return;
             }
 
             ShowToast("Restarting to apply update...");
-            // StopAllCoreAsync (no IsBusy guard): the swap script is already
-            // scheduled, so the children must actually be stopped before exit.
+            // 2) Hentikan semua proses anak dulu (StopAllCoreAsync tidak
+            // punya guard IsBusy, jadi tetap jalan walau IsBusy terkunci).
             await StopAllCoreAsync();
             await Task.Delay(400);
+            // 3) ...baru jadwalkan swap script dan keluar. Script menunggu
+            // proses ini keluar, lalu menukar exe dan meluncurkan yang baru.
+            var (scheduled, scheduleMsg) = AppUpdateService.ScheduleRestart(stagedExe);
+            if (!scheduled)
+            {
+                UpdateStatusText = scheduleMsg;
+                AppendLog("Update", scheduleMsg, "App");
+                ShowToast(scheduleMsg);
+                return;
+            }
+
             App.ExitApp();
         }
         finally
         {
             IsDownloadingUpdate = false;
+            IsBusy = false;
         }
     }
 
@@ -2081,7 +2232,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         string url;
         var active = ActiveTunnelUrl;
-        if ((IsTunnelRunning || IsFrpRunning) &&
+        // Buka URL aktif hanya bila tunnel pemiliknya memang berjalan:
+        // di mode Both, ActiveTunnelUrl sudah memilih yang berjalan, dan
+        // bila tidak ada yang berjalan untuk URL itu, fallback ke localhost.
+        var activeTunnelRunning = TunnelMode switch
+        {
+            "Frp" => IsFrpRunning,
+            "Both" => (IsTunnelRunning && string.Equals(active, TunnelUrl, StringComparison.OrdinalIgnoreCase))
+                || (IsFrpRunning && string.Equals(active, FrpUrl, StringComparison.OrdinalIgnoreCase)),
+            "Fallback" => _activeTunnel == "Frp" ? IsFrpRunning : IsTunnelRunning,
+            _ => IsTunnelRunning,
+        };
+        if ((IsTunnelRunning || IsFrpRunning) && activeTunnelRunning &&
             (active.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
              active.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) &&
             active.EndsWith("/mcp", StringComparison.OrdinalIgnoreCase))

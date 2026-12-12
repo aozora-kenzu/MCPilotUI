@@ -35,6 +35,22 @@ public partial class App : Application
     public static void ExitApp()
     {
         IsExiting = true;
+
+        CleanupAppResources();
+
+        if (Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            desktop.Shutdown();
+        }
+    }
+
+    /// <summary>Stops the second-instance pipe server, hides + disposes the
+    /// tray icon, and shuts down the ViewModel (which stops all child
+    /// processes). Idempotent: Shutdown() is guarded by _disposed and the
+    /// pipe/tray fields are null-guarded, so calling this from both
+    /// ExitApp() and ShutdownRequested is safe.</summary>
+    private static void CleanupAppResources()
+    {
         StopShowWindowPipeServer();
         // Hide the tray icon first: otherwise Windows can leave a ghost icon
         // until the user hovers over it.
@@ -43,6 +59,7 @@ public partial class App : Application
             if (Tray is not null)
             {
                 Tray.IsVisible = false;
+                Tray.Dispose();
                 Tray = null;
             }
         }
@@ -52,10 +69,6 @@ public partial class App : Application
         }
 
         CurrentViewModel?.Shutdown();
-        if (Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-        {
-            desktop.Shutdown();
-        }
     }
 
     public override void Initialize() => AvaloniaXamlLoader.Load(this);
@@ -74,7 +87,7 @@ public partial class App : Application
             desktop.ShutdownRequested += (_, _) =>
             {
                 IsExiting = true;
-                CurrentViewModel?.Shutdown();
+                CleanupAppResources();
             };
 
             StartShowWindowPipeServer();
@@ -193,7 +206,7 @@ public partial class App : Application
                 {
                     using var server = new NamedPipeServerStream(
                         "MCPilotUI-ShowWindow", PipeDirection.In, 1,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await server.WaitForConnectionAsync(cts.Token);
                     _ = await server.ReadAsync(new byte[1], cts.Token);
                     Dispatcher.UIThread.Post(ShowMainWindow);

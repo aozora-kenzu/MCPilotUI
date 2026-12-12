@@ -14,6 +14,10 @@ public sealed class ManagedProcess : IDisposable
 {
     private Process? _process;
 
+    // Set once in Dispose(): a disposed process manager must refuse new
+    // starts (Shutdown can happen while a start sweep is still awaiting).
+    private bool _disposed;
+
     // Guards _process against concurrent Start/Stop/Exited on different
     // threads (UI thread + health timer + Exited callback thread).
     private readonly object _gate = new();
@@ -90,72 +94,83 @@ public sealed class ManagedProcess : IDisposable
         Action<string, string> onLine,
         IReadOnlyDictionary<string, string>? environment = null)
     {
-        if (IsRunning)
+        // Check-then-assign harus atomik di dalam _gate yang sama: dua Start
+        // bersamaan tidak boleh sama-sama lolos lalu saling menimpa _process
+        // (proses pertama bocor tanpa terlacak). Seluruh start sinkron —
+        // buat proses, Start(), assignment, dan BeginOutputReadLine —
+        // dilakukan di bawah satu lock.
+        Process process;
+        bool alreadyExited;
+        lock (_gate)
         {
-            return true;
-        }
+            if (_disposed)
+            {
+                return false;
+            }
 
-        if (environment is not null)
-        {
-            foreach (var kv in environment)
+            if (_process is { HasExited: false })
             {
-                startInfo.Environment[kv.Key] = kv.Value;
+                return true;
             }
-        }
 
-        var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
-        process.OutputDataReceived += (_, e) =>
-        {
-            if (e.Data is not null)
+            if (environment is not null)
             {
-                onLine("out", e.Data);
-            }
-        };
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data is not null)
-            {
-                onLine("err", e.Data);
-            }
-        };
-        process.Exited += (_, _) =>
-        {
-            // Pastikan event hanya dipicu untuk proses aktif saat ini (bukan proses lama saat restart)
-            Action<string>? handler;
-            lock (_gate)
-            {
-                if (!ReferenceEquals(_process, process))
+                foreach (var kv in environment)
                 {
-                    return;
+                    startInfo.Environment[kv.Key] = kv.Value;
+                }
+            }
+
+            process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+            process.OutputDataReceived += (_, e) =>
+            {
+                if (e.Data is not null)
+                {
+                    onLine("out", e.Data);
+                }
+            };
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data is not null)
+                {
+                    onLine("err", e.Data);
+                }
+            };
+            process.Exited += (_, _) =>
+            {
+                // Pastikan event hanya dipicu untuk proses aktif saat ini (bukan proses lama saat restart)
+                Action<string>? handler;
+                lock (_gate)
+                {
+                    if (!ReferenceEquals(_process, process))
+                    {
+                        return;
+                    }
+
+                    _process = null;
+                    handler = Exited;
                 }
 
-                _process = null;
-                handler = Exited;
+                handler?.Invoke(startInfo.FileName);
+            };
+
+            try
+            {
+                if (!process.Start())
+                {
+                    process.Dispose();
+                    return false;
+                }
             }
-
-            handler?.Invoke(startInfo.FileName);
-        };
-
-        try
-        {
-            if (!process.Start())
+            catch
             {
                 process.Dispose();
                 return false;
             }
-        }
-        catch
-        {
-            process.Dispose();
-            return false;
-        }
 
-        // Assign under the lock immediately after Start(): a process that
-        // crashes between Start() and the assignment would otherwise never
-        // fire Exited (the handler requires ReferenceEquals(_process, process)).
-        bool alreadyExited;
-        lock (_gate)
-        {
+            // Assign under the lock immediately after Start(): a process that
+            // crashes between Start() and the assignment would otherwise never
+            // fire Exited (the handler requires ReferenceEquals(_process, process)).
             _process = process;
             try
             {
@@ -165,21 +180,33 @@ public sealed class ManagedProcess : IDisposable
             {
                 alreadyExited = true;
             }
+
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
         }
 
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
         if (alreadyExited)
         {
+            // Tentukan di dalam _gate apakah invoke masih berlaku: bila
+            // handler Exited sudah berjalan duluan, atau Start baru sudah
+            // menimpa _process, jangan invoke lagi (double-fire / stale).
+            Action<string>? handler;
+            bool shouldInvoke;
             lock (_gate)
             {
-                if (ReferenceEquals(_process, process))
+                shouldInvoke = ReferenceEquals(_process, process);
+                if (shouldInvoke)
                 {
                     _process = null;
                 }
+
+                handler = Exited;
             }
 
-            Exited?.Invoke(startInfo.FileName);
+            if (shouldInvoke)
+            {
+                handler?.Invoke(startInfo.FileName);
+            }
         }
 
         return true;
@@ -320,7 +347,15 @@ public sealed class ManagedProcess : IDisposable
         return (killed, stillRunning);
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+        }
+
+        Stop();
+    }
 }
 
 /// <summary>
@@ -357,9 +392,9 @@ public static class ProcessRunner
                 return null;
             }
 
-            var outTask = process.StandardOutput.ReadToEndAsync();
-            var errTask = process.StandardError.ReadToEndAsync();
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var outTask = process.StandardOutput.ReadToEndAsync(cts.Token);
+            var errTask = process.StandardError.ReadToEndAsync(cts.Token);
             await process.WaitForExitAsync(cts.Token);
             await Task.WhenAll(outTask, errTask);
 
@@ -566,20 +601,30 @@ public static class ProcessRunner
 
         try
         {
-            using var response = await Http.GetAsync(publicUrl.TrimEnd('/') + "/health");
+            using var response = await Http.GetAsync(publicUrl.TrimEnd('/') + "/health", HttpCompletionOption.ResponseHeadersRead);
             if (!response.IsSuccessStatusCode)
             {
                 return false;
             }
 
             // Cap the body: a misbehaving proxy must not make us buffer megabytes.
-            var bytes = await response.Content.ReadAsByteArrayAsync();
-            if (bytes.Length > 64 * 1024)
+            // Read at most 64 KB + 1 byte, then stop: anything longer is not
+            // a /health payload, and the full body is never buffered.
+            await using var stream = await response.Content.ReadAsStreamAsync();
+            var buffer = new byte[64 * 1024 + 1];
+            var read = 0;
+            int n;
+            while (read < buffer.Length && (n = await stream.ReadAsync(buffer.AsMemory(read, buffer.Length - read))) > 0)
+            {
+                read += n;
+            }
+
+            if (read > 64 * 1024)
             {
                 return false;
             }
 
-            var health = ParseHealthJson(Encoding.UTF8.GetString(bytes));
+            var health = ParseHealthJson(Encoding.UTF8.GetString(buffer, 0, read));
             return health is { Status: "ok" };
         }
         catch

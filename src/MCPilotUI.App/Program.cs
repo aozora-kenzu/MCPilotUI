@@ -105,7 +105,7 @@ internal static class Program
     {
         try
         {
-            using var client = new NamedPipeClientStream(".", "MCPilotUI-ShowWindow", PipeDirection.Out);
+            using var client = new NamedPipeClientStream(".", "MCPilotUI-ShowWindow", PipeDirection.Out, PipeOptions.CurrentUserOnly);
             client.Connect(500);
             client.WriteByte(1);
             client.Flush();

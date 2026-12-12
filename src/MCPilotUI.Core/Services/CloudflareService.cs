@@ -375,6 +375,39 @@ public static class CloudflareService
         return null;
     }
 
+    /// <summary>Resolves the credentials-file value from config.yml to a full
+    /// path. A relative value is resolved against the portable folder
+    /// data\cloudflared (see WriteTunnelConfig), NOT against the process
+    /// working directory — cloudflared resolves a relative credentials-file
+    /// against its CWD, so callers must pass this full path via
+    /// --credentials-file. Returns null when the config has no
+    /// credentials-file entry.</summary>
+    public static string? ResolveCredentialsFullPath()
+    {
+        if (!File.Exists(ConfigPath))
+        {
+            return null;
+        }
+
+        string? creds = null;
+        foreach (var rawLine in File.ReadLines(ConfigPath))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith("credentials-file:", StringComparison.OrdinalIgnoreCase))
+            {
+                creds = line["credentials-file:".Length..].Trim().Trim('"');
+                break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(creds))
+        {
+            return null;
+        }
+
+        return Path.GetFullPath(Path.IsPathRooted(creds) ? creds : Path.Combine(PortableDir, creds));
+    }
+
     /// <summary>Menulis data\cloudflared\config.yml memakai Tunnel ID agar tidak ambigu.</summary>
     public static string WriteTunnelConfig(string tunnelName, string domain, int port, string credentialsFile, string? tunnelId = null)
     {
@@ -387,7 +420,10 @@ public static class CloudflareService
         {
             var fullCreds = Path.GetFullPath(credentialsFile);
             var fullPortable = Path.GetFullPath(PortableDir);
-            if (fullCreds.StartsWith(fullPortable, StringComparison.OrdinalIgnoreCase))
+            // Bandingkan dengan separator direktori di akhir: tanpa itu folder
+            // saudara seperti data\cloudflared-backup ikut lolos prefix.
+            var portablePrefix = Path.TrimEndingDirectorySeparator(fullPortable) + Path.DirectorySeparatorChar;
+            if (fullCreds.StartsWith(portablePrefix, StringComparison.OrdinalIgnoreCase))
             {
                 credsValue = Path.GetRelativePath(PortableDir, fullCreds);
             }
@@ -532,7 +568,7 @@ public static class CloudflareService
         var cloudflared = PortablePaths.ResolveCloudflaredExe();
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             cloudflared,
-            OriginCertArgs() + "tunnel list --output json",
+            OriginCertArgsList().Concat(["tunnel", "list", "--output", "json"]),
             PortablePaths.DataRoot,
             null,
             timeoutSeconds: 120);
