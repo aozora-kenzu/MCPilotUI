@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using Avalonia;
 using MCPilotUI.Core.Services;
@@ -59,9 +60,14 @@ internal static class Program
         }
         catch (AbandonedMutexException)
         {
+            // The previous instance crashed while holding the mutex: per the
+            // Mutex docs, this thread now OWNS the abandoned mutex. The
+            // constructor threw before assigning _singleInstanceMutex, so
+            // re-create the object (it just opens the same named mutex) and
+            // start normally instead of leaking ownership / returning early.
             try
             {
-                _singleInstanceMutex = Mutex.OpenExisting("MCPilotUI-SingleInstance");
+                _singleInstanceMutex = new Mutex(false, "MCPilotUI-SingleInstance", out _);
             }
             catch
             {
@@ -92,9 +98,35 @@ internal static class Program
     private const int SwShow = 5;
     private const int SwRestore = 9;
 
+    /// <summary>Signals the running instance through the named pipe so it
+    /// can show its window via App.ShowMainWindow() (which keeps Avalonia's
+    /// IsVisible in sync). Returns false when no pipe server answered.</summary>
+    private static bool TrySignalExistingInstance()
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", "MCPilotUI-ShowWindow", PipeDirection.Out);
+            client.Connect(500);
+            client.WriteByte(1);
+            client.Flush();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void BringExistingWindowToFront()
     {
         if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // Prefer the named-pipe signal (Avalonia-aware); Win32 ShowWindow is
+        // only a fallback for an instance started before the pipe server.
+        if (TrySignalExistingInstance())
         {
             return;
         }
@@ -121,3 +153,4 @@ internal static class Program
             .UsePlatformDetect()
             .LogToTrace();
 }
+

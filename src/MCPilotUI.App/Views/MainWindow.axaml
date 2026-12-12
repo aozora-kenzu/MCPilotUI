@@ -141,6 +141,7 @@
                   <TextBlock Text="Control Center" Classes="h1" />
                   <TextBlock Text="Start or stop the local MCP Server and the tunnels for the selected mode in one click." Classes="sec" TextWrapping="Wrap" />
                   <TextBlock Text="{Binding ActiveTunnelText}" Classes="sec" FontWeight="SemiBold" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding OverallTunnelStatusText}" Classes="sec" Foreground="{Binding OverallTunnelStatusBrush}" TextWrapping="Wrap" />
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                   <Button Classes="btn primary" Command="{Binding StartAllCommand}" IsEnabled="{Binding CanStartAll}">
@@ -153,6 +154,12 @@
                     <StackPanel Orientation="Horizontal" Spacing="7">
                       <Path Classes="ico" Data="{StaticResource IconStop}" />
                       <TextBlock Text="Stop All" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </Button>
+                  <Button Classes="btn" Command="{Binding CopyActiveUrlCommand}" ToolTip.Tip="Copy the currently active tunnel MCP URL">
+                    <StackPanel Orientation="Horizontal" Spacing="7">
+                      <Path Classes="ico" Data="{StaticResource IconCopy}" />
+                      <TextBlock Text="Copy Active URL" VerticalAlignment="Center" />
                     </StackPanel>
                   </Button>
                   <Button Classes="btn" Command="{Binding OpenHealthCommand}" ToolTip.Tip="Open /health in browser">
@@ -290,13 +297,13 @@
                     </Border>
 
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                      <Button Classes="btn good" Command="{Binding StartTunnelCommand}" IsEnabled="{Binding !IsTunnelRunning}">
+                      <Button Classes="btn good" Command="{Binding StartTunnelCommand}" IsEnabled="{Binding CanStartTunnel}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                           <Path Classes="ico" Data="{StaticResource IconPlay}" />
                           <TextBlock Text="Start Tunnel" VerticalAlignment="Center" />
                         </StackPanel>
                       </Button>
-                      <Button Classes="btn danger" Command="{Binding StopTunnelCommand}" IsEnabled="{Binding IsTunnelRunning}">
+                      <Button Classes="btn danger" Command="{Binding StopTunnelCommand}" IsEnabled="{Binding CanStopTunnel}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                           <Path Classes="ico" Data="{StaticResource IconStop}" />
                           <TextBlock Text="Stop Tunnel" VerticalAlignment="Center" />
@@ -332,13 +339,13 @@
                     </Grid>
 
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                      <Button Classes="btn good" Command="{Binding StartFrpCommand}" IsEnabled="{Binding !IsFrpRunning}">
+                      <Button Classes="btn good" Command="{Binding StartFrpCommand}" IsEnabled="{Binding CanStartFrp}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                           <Path Classes="ico" Data="{StaticResource IconPlay}" />
                           <TextBlock Text="Start frp" VerticalAlignment="Center" />
                         </StackPanel>
                       </Button>
-                      <Button Classes="btn danger" Command="{Binding StopFrpCommand}" IsEnabled="{Binding IsFrpRunning}">
+                      <Button Classes="btn danger" Command="{Binding StopFrpCommand}" IsEnabled="{Binding CanStopFrp}">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                           <Path Classes="ico" Data="{StaticResource IconStop}" />
                           <TextBlock Text="Stop frp" VerticalAlignment="Center" />
@@ -1062,8 +1069,8 @@
           </StackPanel>
 
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-            <Ellipse Width="7" Height="7" Fill="{Binding TunnelStatusBrush}" VerticalAlignment="Center" />
-            <TextBlock Text="{Binding TunnelStatusText, StringFormat='Tunnel: {0}'}" FontSize="11" Classes="sec" VerticalAlignment="Center" />
+            <Ellipse Width="7" Height="7" Fill="{Binding OverallTunnelStatusBrush}" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding OverallTunnelStatusText, StringFormat='Tunnel: {0}'}" FontSize="11" Classes="sec" VerticalAlignment="Center" />
           </StackPanel>
 
           <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
@@ -1100,3 +1107,4 @@
     </Border>
   </Grid>
 </Window>
+

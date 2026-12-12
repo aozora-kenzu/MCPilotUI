@@ -13,6 +13,10 @@ public static class SettingsService
         WriteIndented = true,
     };
 
+    // Serialises concurrent saves (MainViewModel, SetupViewModel, window
+    // state) so two writers cannot interleave a half-written settings.json.
+    private static readonly object SaveGate = new();
+
     public static AppSettings Load()
     {
         try
@@ -52,8 +56,32 @@ public static class SettingsService
     public static void Save(AppSettings settings)
     {
         PortablePaths.EnsureDataRoot();
-        var json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(PortablePaths.SettingsPath, json);
+        // Atomic save: write to a temp file in the same folder, then move
+        // over the real file, so a crash mid-write never leaves a truncated
+        // settings.json behind.
+        lock (SaveGate)
+        {
+            var tempPath = PortablePaths.SettingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tempPath, JsonSerializer.Serialize(settings, JsonOptions));
+                File.Move(tempPath, PortablePaths.SettingsPath, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                    // Best effort cleanup of the temp file.
+                }
+            }
+        }
     }
 }
 
@@ -173,3 +201,4 @@ public static class EnvFile
         return string.Join(",", unique);
     }
 }
+

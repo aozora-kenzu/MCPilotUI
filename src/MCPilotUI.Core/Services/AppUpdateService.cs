@@ -79,10 +79,14 @@ public static class AppUpdateService
                         name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                     {
                         exeUrl = asset.TryGetProperty("browser_download_url", out var dlEl) ? dlEl.GetString() : null;
-                        if (name.Equals("MCPilotUI.exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            break;
-                        }
+                    }
+
+                    // The release lists MCPilotUI.exe BEFORE MCPilotUI.exe.sha256,
+                    // so breaking on the exe alone used to leave sha256Url null and
+                    // the update was verified only via the fall-back URL.
+                    if (exeUrl is not null && sha256Url is not null)
+                    {
+                        break;
                     }
                 }
             }
@@ -180,7 +184,7 @@ public static class AppUpdateService
                 using var checksumCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 checksumCts.CancelAfter(TimeSpan.FromSeconds(30));
                 var checksumText = await Http.GetStringAsync(checksumUrl, checksumCts.Token);
-                expectedHash = checksumText.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim().ToLowerInvariant() ?? string.Empty;
+                expectedHash = ParseChecksumText(checksumText);
             }
             catch (Exception ex)
             {
@@ -213,16 +217,26 @@ public static class AppUpdateService
 
             var pid = Environment.ProcessId;
             var backupExe = currentExe + ".old";
-            var scriptPath = Path.Combine(Path.GetTempPath(), $"mcpilotui-update-{pid}.cmd");
+            // Script lives in the portable Downloads folder (data\), not %TEMP%:
+            // the update must not depend on the system temp folder.
+            Directory.CreateDirectory(PortablePaths.DownloadsDir);
+            var scriptPath = Path.Combine(PortablePaths.DownloadsDir, $"mcpilotui-update-{pid}.cmd");
+            // Batch-escape '%': a path containing '%' would otherwise be read
+            // as a batch variable.
+            static string BatchEscape(string value) => value.Replace("%", "%%");
             var script = $"""
                 @echo off
+                chcp 65001 >NUL
                 setlocal
                 set "PID={pid}"
-                set "TARGET={currentExe}"
-                set "STAGED={stagedExe}"
-                set "BACKUP={backupExe}"
+                set "TARGET={BatchEscape(currentExe)}"
+                set "STAGED={BatchEscape(stagedExe)}"
+                set "BACKUP={BatchEscape(backupExe)}"
 
+                set /a WAIT_TRIES=0
                 :wait_exit
+                set /a WAIT_TRIES+=1
+                if %WAIT_TRIES% GEQ 60 goto swap_exe
                 tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
                 if not errorlevel 1 (
                   ping -n 2 127.0.0.1 >NUL
@@ -230,10 +244,10 @@ public static class AppUpdateService
                 )
 
                 set /a TRIES=0
+                if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
                 :swap_exe
                 set /a TRIES+=1
-                if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
-                move /Y "%TARGET%" "%BACKUP%" >NUL 2>&1
+                if exist "%TARGET%" move /Y "%TARGET%" "%BACKUP%" >NUL 2>&1
                 move /Y "%STAGED%" "%TARGET%" >NUL 2>&1
                 if errorlevel 1 (
                   if %TRIES% LSS 20 (
@@ -256,10 +270,10 @@ public static class AppUpdateService
             var startInfo = new ProcessStartInfo
             {
                 FileName = "cmd.exe",
-                Arguments = $"/c \"{scriptPath}\"",
                 WorkingDirectory = appDir,
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                ArgumentList = { "/c", scriptPath },
             };
             Process.Start(startInfo);
             return (true, $"Update {latestTag} staged. Restarting MCPilotUI...");
@@ -277,6 +291,13 @@ public static class AppUpdateService
             return (false, $"Update failed: {ex.Message}");
         }
     }
+
+    /// <summary>Extracts the hex hash from a .sha256 file (first token).
+    /// Trim() does not remove U+FEFF (BOM): a BOM'd checksum file would yield
+    /// a 65-char "hash" and fail validation as invalid.</summary>
+    public static string ParseChecksumText(string? text) =>
+        text?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault()?.Trim().TrimStart('\uFEFF').ToLowerInvariant() ?? string.Empty;
 
     public static bool TryParseTagVersion(string tag, out Version version)
     {
@@ -320,3 +341,4 @@ public static class AppUpdateService
         }
     }
 }
+

@@ -14,7 +14,27 @@ public sealed class ManagedProcess : IDisposable
 {
     private Process? _process;
 
-    public bool IsRunning => _process is { HasExited: false };
+    // Guards _process against concurrent Start/Stop/Exited on different
+    // threads (UI thread + health timer + Exited callback thread).
+    private readonly object _gate = new();
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                try
+                {
+                    return _process is { HasExited: false };
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+            }
+        }
+    }
 
     public event Action<string>? Exited;
 
@@ -26,11 +46,6 @@ public sealed class ManagedProcess : IDisposable
         Action<string, string> onLine,
         IReadOnlyDictionary<string, string>? environment = null)
     {
-        if (IsRunning)
-        {
-            return true;
-        }
-
         var startInfo = new ProcessStartInfo
         {
             FileName = fileName,
@@ -41,6 +56,44 @@ public sealed class ManagedProcess : IDisposable
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
+        return StartCore(startInfo, onLine, environment);
+    }
+
+    /// <summary>Starts a process with an argument list (no hand-built Arguments
+    /// string): user input (tunnel name, paths) cannot escape a closing quote.</summary>
+    public bool Start(
+        string fileName,
+        IEnumerable<string> arguments,
+        string workingDirectory,
+        Action<string, string> onLine,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        return StartCore(startInfo, onLine, environment);
+    }
+
+    private bool StartCore(
+        ProcessStartInfo startInfo,
+        Action<string, string> onLine,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        if (IsRunning)
+        {
+            return true;
+        }
 
         if (environment is not null)
         {
@@ -68,11 +121,19 @@ public sealed class ManagedProcess : IDisposable
         process.Exited += (_, _) =>
         {
             // Pastikan event hanya dipicu untuk proses aktif saat ini (bukan proses lama saat restart)
-            if (ReferenceEquals(_process, process))
+            Action<string>? handler;
+            lock (_gate)
             {
+                if (!ReferenceEquals(_process, process))
+                {
+                    return;
+                }
+
                 _process = null;
-                Exited?.Invoke(fileName);
+                handler = Exited;
             }
+
+            handler?.Invoke(startInfo.FileName);
         };
 
         try
@@ -89,9 +150,38 @@ public sealed class ManagedProcess : IDisposable
             return false;
         }
 
-        _process = process;
+        // Assign under the lock immediately after Start(): a process that
+        // crashes between Start() and the assignment would otherwise never
+        // fire Exited (the handler requires ReferenceEquals(_process, process)).
+        bool alreadyExited;
+        lock (_gate)
+        {
+            _process = process;
+            try
+            {
+                alreadyExited = process.HasExited;
+            }
+            catch (ObjectDisposedException)
+            {
+                alreadyExited = true;
+            }
+        }
+
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+        if (alreadyExited)
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_process, process))
+                {
+                    _process = null;
+                }
+            }
+
+            Exited?.Invoke(startInfo.FileName);
+        }
+
         return true;
     }
 
@@ -101,8 +191,13 @@ public sealed class ManagedProcess : IDisposable
     /// </summary>
     public bool Stop()
     {
-        var process = _process;
-        _process = null;
+        Process? process;
+        lock (_gate)
+        {
+            process = _process;
+            _process = null;
+        }
+
         if (process is null)
         {
             return true;
@@ -239,22 +334,24 @@ public static class ProcessRunner
     private static readonly Regex QuickTunnelRegex =
         new(@"https://[a-z0-9-]+\.trycloudflare\.com", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    /// <summary>Menjalankan "exe --version" dengan pembacaan stdout/stderr paralel agar bebas deadlock.</summary>
+    /// <summary>Menjalankan "exe --version" dengan pembacaan stdout/stderr paralel agar bebas deadlock.
+    /// Timeout 10 detik + kill: a hung/corrupt binary must not block the UI forever.</summary>
     public static async Task<string?> GetVersionAsync(string exe)
     {
+        Process? process = null;
         try
         {
             var startInfo = new ProcessStartInfo
             {
                 FileName = exe,
-                Arguments = "--version",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
+                ArgumentList = { "--version" },
             };
 
-            using var process = Process.Start(startInfo);
+            process = Process.Start(startInfo);
             if (process is null)
             {
                 return null;
@@ -262,16 +359,34 @@ public static class ProcessRunner
 
             var outTask = process.StandardOutput.ReadToEndAsync();
             var errTask = process.StandardError.ReadToEndAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await process.WaitForExitAsync(cts.Token);
             await Task.WhenAll(outTask, errTask);
-            await process.WaitForExitAsync();
 
             var text = string.IsNullOrWhiteSpace(outTask.Result) ? errTask.Result : outTask.Result;
             return text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                 .FirstOrDefault()?.Trim();
         }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process?.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Best effort kill of the hung process.
+            }
+
+            return null;
+        }
         catch
         {
             return null;
+        }
+        finally
+        {
+            process?.Dispose();
         }
     }
 
@@ -279,6 +394,53 @@ public static class ProcessRunner
     public static async Task<(int ExitCode, string Output)> RunCommandAsync(
         string fileName,
         string arguments,
+        string workingDirectory,
+        Action<string>? onLine = null,
+        int timeoutSeconds = 300,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            Arguments = arguments,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        return await RunCommandCoreAsync(startInfo, workingDirectory, onLine, timeoutSeconds, environment);
+    }
+
+    /// <summary>RunCommandAsync with an argument list (no hand-built Arguments
+    /// string): user input cannot escape a closing quote.</summary>
+    public static async Task<(int ExitCode, string Output)> RunCommandAsync(
+        string fileName,
+        IEnumerable<string> arguments,
+        string workingDirectory,
+        Action<string>? onLine = null,
+        int timeoutSeconds = 300,
+        IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            WorkingDirectory = workingDirectory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        return await RunCommandCoreAsync(startInfo, workingDirectory, onLine, timeoutSeconds, environment);
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunCommandCoreAsync(
+        ProcessStartInfo startInfo,
         string workingDirectory,
         Action<string>? onLine = null,
         int timeoutSeconds = 300,
@@ -294,17 +456,6 @@ public static class ProcessRunner
             {
                 Directory.CreateDirectory(workingDirectory);
             }
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                WorkingDirectory = workingDirectory,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            };
 
             if (environment is not null)
             {
@@ -342,7 +493,7 @@ public static class ProcessRunner
 
             if (!process.Start())
             {
-                return (-1, "Could not start " + fileName);
+                return (-1, "Could not start " + startInfo.FileName);
             }
 
             process.BeginOutputReadLine();
@@ -370,7 +521,7 @@ public static class ProcessRunner
                 // Abaikan error saat menghentikan proses timeout.
             }
 
-            return (-1, $"Timed out after {timeoutSeconds}s: {fileName} {arguments}");
+            return (-1, $"Timed out after {timeoutSeconds}s: {startInfo.FileName}");
         }
         catch (Exception ex)
         {
@@ -402,7 +553,10 @@ public static class ProcessRunner
         }
     }
 
-    /// <summary>Memeriksa endpoint publik GET {publicUrl}/health lewat tunnel (dipakai fallback switcher).</summary>
+    /// <summary>Memeriksa endpoint publik GET {publicUrl}/health lewat tunnel (dipakai fallback switcher).
+    /// Any HTTP 2xx is not enough: a tunnel error page or a proxy that answers
+    /// 200 with HTML must not count as a healthy MCP. The body must parse as
+    /// a /health JSON payload with status "ok" (same as CheckHealthAsync).</summary>
     public static async Task<bool> CheckPublicHealthAsync(string publicUrl)
     {
         if (string.IsNullOrWhiteSpace(publicUrl))
@@ -413,12 +567,69 @@ public static class ProcessRunner
         try
         {
             using var response = await Http.GetAsync(publicUrl.TrimEnd('/') + "/health");
-            return response.IsSuccessStatusCode;
+            if (!response.IsSuccessStatusCode)
+            {
+                return false;
+            }
+
+            // Cap the body: a misbehaving proxy must not make us buffer megabytes.
+            var bytes = await response.Content.ReadAsByteArrayAsync();
+            if (bytes.Length > 64 * 1024)
+            {
+                return false;
+            }
+
+            var health = ParseHealthJson(Encoding.UTF8.GetString(bytes));
+            return health is { Status: "ok" };
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>Resolves an executable to an absolute path: a rooted path is
+    /// returned as-is when it exists; otherwise the system PATH is searched.
+    /// Returns null when the executable cannot be found (callers must not
+    /// claim a process is stopped based on a bare, unresolvable name).</summary>
+    public static string? ResolveExecutableFullPath(string exe)
+    {
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            return null;
+        }
+
+        var trimmed = exe.Trim();
+        if (Path.IsPathRooted(trimmed))
+        {
+            return File.Exists(trimmed) ? Path.GetFullPath(trimmed) : null;
+        }
+
+        var fileName = trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? trimmed : trimmed + ".exe";
+        var path = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var dir in path.Split(Path.PathSeparator))
+        {
+            var clean = dir.Trim().Trim('"');
+            if (clean.Length == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                var candidate = Path.Combine(clean, fileName);
+                if (File.Exists(candidate))
+                {
+                    return Path.GetFullPath(candidate);
+                }
+            }
+            catch
+            {
+                // Ignore malformed PATH entries.
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Parsing payload JSON /health (dipisah agar mudah diuji pada unit test).</summary>
@@ -460,3 +671,4 @@ public static class ProcessRunner
         return match.Success ? match.Value : null;
     }
 }
+

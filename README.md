@@ -36,7 +36,7 @@ Pick one of 4 modes in Control / Settings > Tunnel. All modes forward the same l
 
 frp setup: enter the frps server address/port, subdomain, public URL, and frp auth token in Settings > Tunnel (token is masked and never logged). `frpc.exe` is downloaded automatically to `data\frp` by the Setup Wizard, or an `frpc.exe` already on the system PATH is accepted. If the public URL is left empty it is derived from the subdomain. The frp server (droplet) must already run frps with `subdomainHost` matching your domain and TLS forced.
 
-v1.1.0 also fixes the review findings: clean shutdown of MCP/tunnel/frp processes on exit (no orphans holding port 8787), fallback failover when one tunnel dies, Setup tool list refresh after download, mode-aware Start All, tunnel mode auto-save, frp config escaping, and SHA-256 verification for self-updates.
+v1.1.0 also fixes the review findings: clean shutdown of MCP/tunnel/frp processes on exit (no orphans holding port 8787), fallback failover when one tunnel dies, Setup tool list refresh after download, mode-aware Start All, tunnel mode auto-save, frp config escaping, and SHA-256 verification for self-updates. Round 3 adds: update swap rollback safety, verified tool downloads (frp zip SHA-256), thread-safe process management, mode-aware status bar/tray/OpenHealth with Copy Active URL, IsBusy-guarded individual Start/Stop, stale fallback probe discard, atomic settings save, and ArgumentList process calls. Round 4 fixes the Named Tunnel 503: the app now starts cloudflared with `--config data\cloudflared\config.yml`, so the portable ingress rules are actually used.
 
 Redesigned with a **Zed.dev-inspired Top Tab Bar**, strict **GitHub Dark** color palette, **Ioskeley Mono** typography, **Tabler outline icons**, and a **collapsible bottom Live Log Drawer**, MCPilotUI keeps daily operations (`Start All`, `Stop All`, URL/AUTH copy, live logs) immediately accessible while organizing initial setup and configuration into distraction-free views.
 
@@ -79,7 +79,7 @@ Place real UI screenshots under `docs/screenshots/` to populate this gallery:
 
 | Tab | Capabilities |
 | :--- | :--- |
-| **Control** | `Start All` / `Stop All`, independent MCP, Cloudflare Tunnel & frp Tunnel controls, Tunnel Mode selector (Cloudflare / frp / Both / Fallback) with Fallback primary selector, Named/Quick Tunnel toggle, `Copy URL` (both tunnels), masked `Copy AUTH`, `Open /health` (active tunnel, with 503 guard), real Cloudflare login check, and environment checklist (now including frpc) |
+| **Control** | `Start All` / `Stop All`, independent MCP, Cloudflare Tunnel & frp Tunnel controls, Tunnel Mode selector (Cloudflare / frp / Both / Fallback) with Fallback primary selector, Named/Quick Tunnel toggle, `Copy URL` (both tunnels), masked `Copy AUTH`, `Copy Active URL`, `Open /health` (active tunnel, with 503 guard), real Cloudflare login check, and environment checklist (now including frpc) |
 | **Setup** | 5-step guided stepper: portable downloads (size/speed/ETA/cancel), `git clone` + 15-tool patch, `.env` writer, browser Cloudflare login + Tunnel-ID DNS routing, and temporary `/health` verification |
 | **Tools** | Live inspection of `src/tools.mjs`, 15 locked default tools + re-apply button, 22 toggleable zero-dependency optional tools with automatic `.opt.bak` backup and `node --check` syntax verification |
 | **Settings** | 4 focused sub-tabs: `General` (Tray & Startup), `Tunnel & Paths`, `.env Editor` (comment-preserving), and `Cloudflare API` (optional remote Zero Trust + DNS delete & local reset) |
@@ -167,3 +167,4 @@ MCPilotUI/
 ## License
 
 MIT License (Copyright (c) 2026 Aozora Kenzu / AKZ Team) — see [LICENSE](LICENSE).
+

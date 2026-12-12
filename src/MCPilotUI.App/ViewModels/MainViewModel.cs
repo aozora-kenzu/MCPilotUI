@@ -37,6 +37,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private int _cloudflareOkStreak;
     private int _frpOkStreak; 
     private string _activeTunnel = "Cloudflare"; // "Cloudflare" or "Frp" — only used in Fallback mode.
+
+    // Generation counter for fallback probes: incremented on every streak
+    // reset, so a stale Task.WhenAll result (started before the reset) is
+    // recognised as stale and discarded after the await.
+    private int _fallbackGeneration;
     private readonly DispatcherTimer _healthTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private AppSettings _settings = SettingsService.Load();
@@ -80,6 +85,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _frpUrl = string.Empty;
     [ObservableProperty] private bool _isFrpRunning;
     [ObservableProperty] private string _activeTunnelText = "Active tunnel: Cloudflare"; 
+    [ObservableProperty] private string _overallTunnelStatusText = "Cloudflare: Stopped";
+    [ObservableProperty] private IBrush _overallTunnelStatusBrush = RedBrush;
     [ObservableProperty] private string _healthText = "Health: unreachable - MCP is stopped.";
     [ObservableProperty] private string _allowedRootsText = "Allowed roots: (not loaded)";
     [ObservableProperty] private bool _isMcpRunning;
@@ -90,6 +97,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public bool HasTunnelWarning => !string.IsNullOrWhiteSpace(TunnelWarningText);
     public bool CanStartAll => !IsBusy && (!IsMcpRunning || (ShouldRunCloudflare && !IsTunnelRunning) || (ShouldRunFrp && !IsFrpRunning));
     public bool CanStopAll => !IsBusy && (IsMcpRunning || IsTunnelRunning || IsFrpRunning);
+
+    // Per-service start/stop guards (bound to the individual buttons): a
+    // double-click while IsBusy must not start two MCP/tunnel/frp processes.
+    public bool CanStartMcp => !IsBusy && !IsMcpRunning;
+    public bool CanStopMcp => !IsBusy && IsMcpRunning;
+    public bool CanStartTunnel => !IsBusy && !IsTunnelRunning;
+    public bool CanStopTunnel => !IsBusy && IsTunnelRunning;
+    public bool CanStartFrp => !IsBusy && !IsFrpRunning;
+    public bool CanStopFrp => !IsBusy && IsFrpRunning;
+
+    private void NotifyServiceCanProperties()
+    {
+        OnPropertyChanged(nameof(CanStartMcp));
+        OnPropertyChanged(nameof(CanStopMcp));
+        OnPropertyChanged(nameof(CanStartTunnel));
+        OnPropertyChanged(nameof(CanStopTunnel));
+        OnPropertyChanged(nameof(CanStartFrp));
+        OnPropertyChanged(nameof(CanStopFrp));
+    }
 
     // Tunnel mode helpers (bound to the 4-option selector in Control / Settings).
     public bool IsModeCloudflare => TunnelMode == "Cloudflare";
@@ -103,18 +129,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(CanStartAll));
         OnPropertyChanged(nameof(CanStopAll));
+        NotifyServiceCanProperties();
     }
 
     partial void OnIsTunnelRunningChanged(bool value)
     {
         OnPropertyChanged(nameof(CanStartAll));
         OnPropertyChanged(nameof(CanStopAll));
+        NotifyServiceCanProperties();
     }
 
     partial void OnIsFrpRunningChanged(bool value)
     {
         OnPropertyChanged(nameof(CanStartAll));
         OnPropertyChanged(nameof(CanStopAll));
+        NotifyServiceCanProperties();
     }
 
     partial void OnTunnelModeChanged(string value)
@@ -146,6 +175,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(CanStartAll));
         OnPropertyChanged(nameof(CanStopAll));
+        NotifyServiceCanProperties();
     }
 
     // --- Cloudflare Login & MCP AUTH ---
@@ -250,7 +280,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         FrpServerPortText = _settings.FrpServerPort is >= 1 and <= 65535 ? _settings.FrpServerPort.ToString() : "7000";
         FrpToken = _settings.FrpToken;
         FrpSubdomain = string.IsNullOrWhiteSpace(_settings.FrpSubdomain) ? "mcp" : _settings.FrpSubdomain.Trim();
-        FrpPublicUrl = (_settings.FrpPublicUrl ?? string.Empty).Trim();
+        // An empty FrpPublicUrl is derived from the subdomain (e.g. subdomain
+        // "dev" -> https://dev.example.com), never hard-coded to "mcp".
+        FrpPublicUrl = FrpService.ResolvePublicUrl(_settings.FrpPublicUrl, FrpSubdomain);
         FallbackPrimary = string.Equals(_settings.FallbackPrimary, "Frp", StringComparison.OrdinalIgnoreCase) ? "Frp" : "Cloudflare";
         _activeTunnel = FallbackPrimary;
         McpPort = _settings.McpPort;
@@ -340,6 +372,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
         try { _healthTimer.Stop(); } catch { }
         try { _toastTimer.Stop(); } catch { }
+        try { Setup?.CancelDownloads(); } catch { }
         try { _mcp.Dispose(); } catch { }
         try { _tunnel.Dispose(); } catch { }
         try { _frp.Dispose(); } catch { }
@@ -544,13 +577,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // --- 1-Klik Start All & Stop All ---
 
-    private static string NormalizeTunnelMode(string? mode) => mode switch
+    private static string NormalizeTunnelMode(string? mode)
     {
-        "Frp" => "Frp",
-        "Both" => "Both",
-        "Fallback" => "Fallback",
-        _ => "Cloudflare",
-    };
+        if (string.Equals(mode, "Frp", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Frp";
+        }
+
+        if (string.Equals(mode, "Both", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Both";
+        }
+
+        if (string.Equals(mode, "Fallback", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Fallback";
+        }
+
+        return "Cloudflare";
+    }
 
     private bool ShouldRunCloudflare => TunnelMode is "Cloudflare" or "Both" or "Fallback";
     private bool ShouldRunFrp => TunnelMode is "Frp" or "Both" or "Fallback";
@@ -623,25 +668,33 @@ public partial class MainViewModel : ObservableObject, IDisposable
         IsBusy = true;
         try
         {
-            ResetFallbackStreaks();
-            if (IsTunnelRunning)
-            {
-                await StopTunnelCoreAsync();
-            }
-
-            if (IsFrpRunning)
-            {
-                await StopFrpCoreAsync();
-            }
-
-            if (IsMcpRunning)
-            {
-                await StopMcpCoreAsync();
-            }
+            await StopAllCoreAsync();
         }
         finally
         {
             IsBusy = false;
+        }
+    }
+
+    // Stops every child process without the IsBusy guard: UpdateAndRestartAsync
+    // calls this after a download (IsBusy may still be set there), and the
+    // update swap script must only run after the children are stopped.
+    private async Task StopAllCoreAsync()
+    {
+        ResetFallbackStreaks();
+        if (IsTunnelRunning)
+        {
+            await StopTunnelCoreAsync();
+        }
+
+        if (IsFrpRunning)
+        {
+            await StopFrpCoreAsync();
+        }
+
+        if (IsMcpRunning)
+        {
+            await StopMcpCoreAsync();
         }
     }
 
@@ -650,7 +703,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task StartMcpAsync()
     {
-        if (IsMcpRunning)
+        if (IsBusy || IsMcpRunning)
         {
             return;
         }
@@ -660,6 +713,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task StartMcpCoreAsync()
     {
+        // Never start a child process while the app is shutting down.
+        if (_disposed)
+        {
+            return;
+        }
+
         var serverPath = Path.Combine(RepoPath, "src", "server.mjs");
         if (!File.Exists(serverPath))
         {
@@ -676,7 +735,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
 
         AppendLog("MCP", $"Starting node src/server.mjs in {RepoPath} (port {McpPort})...", "MCP");
-        var started = _mcp.Start(nodeExe, "src/server.mjs", RepoPath, (kind, line) =>
+        var started = _mcp.Start(nodeExe, new[] { "src/server.mjs" }, RepoPath, (kind, line) =>
             AppendLog(kind == "err" ? "MCP!" : "MCP", line, "MCP"));
         if (!started)
         {
@@ -693,13 +752,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
         await RefreshHealthAsync();
         RefreshAuthSecret();
         UpdateTunnelWarning();
-        ShowToast("MCP server started.");
+        // The process may have crashed during the 1800ms wait: only claim
+        // success when it is actually still running afterwards.
+        if (IsMcpRunning)
+        {
+            ShowToast("MCP server started.");
+        }
     }
 
     [RelayCommand]
     private async Task StopMcpAsync()
     {
-        if (!IsMcpRunning)
+        if (IsBusy || !IsMcpRunning)
         {
             return;
         }
@@ -757,7 +821,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task StartTunnelAsync()
     {
-        if (IsTunnelRunning)
+        if (IsBusy || IsTunnelRunning)
         {
             return;
         }
@@ -767,6 +831,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task StartTunnelCoreAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (!IsMcpRunning)
         {
             ShowToast("Start MCP server first (otherwise tunnel returns 503).");
@@ -792,7 +861,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppendLog("Tunnel", $"Cleaned up {strayKilled} stray cloudflared process(es) before starting.", "Tunnel");
         }
 
-        string args;
+        // ArgumentList (not a hand-built Arguments string): the tunnel target
+        // is user input and must not be able to escape a closing quote.
+        var tunnelArgs = new List<string>();
         if (UseNamedTunnel)
         {
             var tunnelTarget = CloudflareService.ReadConfigTunnel(CloudflareService.ConfigPath);
@@ -801,7 +872,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 tunnelTarget = TunnelName.Trim();
             }
 
-            args = CloudflareService.ConfigArgs() + $"tunnel run \"{tunnelTarget}\"";
+            // WAJIB: --config dulu agar cloudflared memakai data\cloudflared\config.yml
+            // (ingress hostname -> http://127.0.0.1:{McpPort}). Tanpa ini cloudflared
+            // mencari config di %USERPROFILE%\.cloudflared, tidak menemukan ingress,
+            // dan mengembalikan 503 "No ingress rules were defined" untuk semua request.
+            // Jangan hapus baris ini: ConfigArgsList() mengembalikan daftar kosong bila
+            // config.yml belum ada, dan StartTunnelCoreAsync sudah menolak start bila
+            // ValidateConfig() gagal, jadi config selalu ada di titik ini.
+            tunnelArgs.AddRange(CloudflareService.ConfigArgsList());
+            tunnelArgs.AddRange(CloudflareService.OriginCertArgsList());
+            tunnelArgs.Add("tunnel");
+            tunnelArgs.Add("run");
+            tunnelArgs.Add(tunnelTarget);
             TunnelUrl = string.IsNullOrWhiteSpace(PublicUrl)
                 ? string.Empty
                 : $"{PublicUrl.TrimEnd('/')}/mcp";
@@ -809,11 +891,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
         }
         else
         {
-            args = $"tunnel --url http://127.0.0.1:{McpPort}";
+            tunnelArgs.Add("tunnel");
+            tunnelArgs.Add("--url");
+            tunnelArgs.Add($"http://127.0.0.1:{McpPort}");
             AppendLog("Tunnel", $"Starting Quick Tunnel to http://127.0.0.1:{McpPort}...", "Tunnel");
         }
 
-        var started = _tunnel.Start(cloudflaredExe, args, PortablePaths.DataRoot, (kind, line) =>
+        var started = _tunnel.Start(cloudflaredExe, tunnelArgs, PortablePaths.DataRoot, (kind, line) =>
         {
             AppendLog(kind == "err" ? "Tunnel!" : "Tunnel", line, "Tunnel");
             if (!UseNamedTunnel)
@@ -849,7 +933,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task StopTunnelAsync()
     {
-        if (!IsTunnelRunning)
+        if (IsBusy || !IsTunnelRunning)
         {
             return;
         }
@@ -862,12 +946,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var stopped = await Task.Run(() => _tunnel.Stop());
         if (!stopped)
         {
-            var cloudflaredExe = PortablePaths.ResolveCloudflaredExe();
-            var (killed, remaining) = await Task.Run(() => ManagedProcess.KillProcessesByExePath(cloudflaredExe));
-            stopped = remaining == 0;
-            AppendLog("Tunnel", stopped
-                ? $"Cleaned up {killed} remaining cloudflared process(es)."
-                : $"WARNING: {remaining} cloudflared process(es) still running.", "Tunnel");
+            // KillProcessesByExePath returns (0, 0) for a bare, unrooted name:
+            // resolve the full path first, and only claim "stopped" when the
+            // exe was actually found on disk and no process remains.
+            var cloudflaredExe = ProcessRunner.ResolveExecutableFullPath(PortablePaths.ResolveCloudflaredExe());
+            if (cloudflaredExe is null)
+            {
+                AppendLog("Tunnel", "WARNING: cloudflared not found on disk - cannot verify it stopped.", "Tunnel");
+            }
+            else
+            {
+                var (killed, remaining) = await Task.Run(() => ManagedProcess.KillProcessesByExePath(cloudflaredExe));
+                stopped = remaining == 0;
+                AppendLog("Tunnel", stopped
+                    ? $"Cleaned up {killed} remaining cloudflared process(es)."
+                    : $"WARNING: {remaining} cloudflared process(es) still running.", "Tunnel");
+            }
         }
 
         if (!stopped)
@@ -891,7 +985,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task StartFrpAsync()
     {
-        if (IsFrpRunning)
+        if (IsBusy || IsFrpRunning)
         {
             return;
         }
@@ -901,6 +995,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private async Task StartFrpCoreAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (!IsMcpRunning)
         {
             ShowToast("Start MCP server first (otherwise tunnel returns 503).");
@@ -926,9 +1025,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        // Tulis ulang frpc.toml dari settings (token tidak pernah di-log).
-        FrpService.BuildFrpcConfig(FrpServerAddr, frpPort, FrpToken, FrpSubdomain, McpPort);
-
+        // Kill stray frpc FIRST, then write frpc.toml: writing the config
+        // before the kill used to leave a fresh config that a stray process
+        // could pick up, and a BuildFrpcConfig failure left no config at all
+        // with no visible error.
         var frpcExe = PortablePaths.ResolveFrpcExe();
         var (strayKilled, _) = await Task.Run(() => ManagedProcess.KillProcessesByExePath(frpcExe));
         if (strayKilled > 0)
@@ -936,10 +1036,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
             AppendLog("Tunnel", $"Cleaned up {strayKilled} stray frpc process(es) before starting.", "Tunnel");
         }
 
+        try
+        {
+            FrpService.BuildFrpcConfig(FrpServerAddr, frpPort, FrpToken, FrpSubdomain, McpPort);
+        }
+        catch (Exception ex)
+        {
+            ShowToast("Could not write frpc.toml: " + ex.Message);
+            AppendLog("Tunnel", "frp start refused: could not write frpc.toml - " + ex.Message, "Tunnel");
+            return;
+        }
+
         FrpUrl = $"{FrpPublicUrl.TrimEnd('/')}/mcp";
         AppendLog("Tunnel", $"Starting frp Tunnel to {FrpServerAddr}:{frpPort} ({FrpPublicUrl})...", "Tunnel");
 
-        var started = _frp.Start(frpcExe, "-c \"" + FrpService.ConfigPath + "\"", PortablePaths.DataRoot,
+        var started = _frp.Start(frpcExe, new[] { "-c", FrpService.ConfigPath }, PortablePaths.DataRoot,
             (kind, line) => AppendLog(kind == "err" ? "Tunnel!" : "Tunnel", line, "Tunnel"));
         if (!started)
         {
@@ -959,7 +1070,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task StopFrpAsync()
     {
-        if (!IsFrpRunning)
+        if (IsBusy || !IsFrpRunning)
         {
             return;
         }
@@ -972,12 +1083,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var stopped = await Task.Run(() => _frp.Stop());
         if (!stopped)
         {
-            var frpcExe = PortablePaths.ResolveFrpcExe();
-            var (killed, remaining) = await Task.Run(() => ManagedProcess.KillProcessesByExePath(frpcExe));
-            stopped = remaining == 0;
-            AppendLog("Tunnel", stopped
-                ? $"Cleaned up {killed} remaining frpc process(es)."
-                : $"WARNING: {remaining} frpc process(es) still running.", "Tunnel");
+            // Same rule as StopTunnelCoreAsync: resolve the full path first
+            // (a bare "frpc" from PATH returns (0, 0) and must not be read
+            // as "stopped").
+            var frpcExe = ProcessRunner.ResolveExecutableFullPath(PortablePaths.ResolveFrpcExe());
+            if (frpcExe is null)
+            {
+                AppendLog("Tunnel", "WARNING: frpc not found on disk - cannot verify it stopped.", "Tunnel");
+            }
+            else
+            {
+                var (killed, remaining) = await Task.Run(() => ManagedProcess.KillProcessesByExePath(frpcExe));
+                stopped = remaining == 0;
+                AppendLog("Tunnel", stopped
+                    ? $"Cleaned up {killed} remaining frpc process(es)."
+                    : $"WARNING: {remaining} frpc process(es) still running.", "Tunnel");
+            }
         }
 
         if (!stopped)
@@ -1059,16 +1180,38 @@ public partial class MainViewModel : ObservableObject, IDisposable
             ? "Configure frp in Settings > Tunnel."
             : $"{FrpPublicUrl.TrimEnd('/')}/mcp";
 
+        var activeRunning = _activeTunnel == "Frp" ? IsFrpRunning : IsTunnelRunning;
+        var standbyRunning = _activeTunnel == "Frp" ? IsTunnelRunning : IsFrpRunning;
         ActiveTunnelText = TunnelMode switch
         {
             "Frp" => "Active tunnel: frp" + (IsFrpRunning ? "" : " (not running)"),
-            "Both" => "Active tunnels: Cloudflare + frp",
+            "Both" => "Active tunnels: Cloudflare" + (IsTunnelRunning ? "" : " (not running)")
+                + " + frp" + (IsFrpRunning ? "" : " (not running)"),
             "Fallback" => "Active tunnel: " + _activeTunnel + (IsTunnelRunning && IsFrpRunning
                 ? " (fallback, hot standby ready)"
                 : !IsTunnelRunning && !IsFrpRunning
                     ? " (not running)"
-                    : " (standby not running)"),
+                    : !activeRunning
+                        ? " (active tunnel not running - standby ready)"
+                        : " (standby not running)"),
             _ => "Active tunnel: Cloudflare" + (IsTunnelRunning ? "" : " (not running)"),
+        };
+
+        // Combined tunnel status for the Control Center and the status bar
+        // (mode-aware, not Cloudflare-only).
+        OverallTunnelStatusText = TunnelMode switch
+        {
+            "Frp" => "frp: " + FrpStatusText,
+            "Both" => $"Cloudflare: {TunnelStatusText} · frp: {FrpStatusText}",
+            "Fallback" => ActiveTunnelText,
+            _ => "Cloudflare: " + TunnelStatusText,
+        };
+        OverallTunnelStatusBrush = TunnelMode switch
+        {
+            "Frp" => FrpStatusBrush,
+            "Both" => IsTunnelRunning || IsFrpRunning ? GreenBrush : RedBrush,
+            "Fallback" => activeRunning ? GreenBrush : OrangeBrush,
+            _ => TunnelStatusBrush,
         };
         OnPropertyChanged(nameof(ActiveTunnelUrl));
         UpdateTunnelWarning();
@@ -1152,6 +1295,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _frpFailStreak = 0;
         _cloudflareOkStreak = 0;
         _frpOkStreak = 0;
+        // A new generation invalidates any probe results still in flight
+        // (CheckFallbackAsync discards them after the await).
+        _fallbackGeneration++;
     }
 
     /// <summary>
@@ -1192,20 +1338,33 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var frpTask = frpProbe
             ? ProcessRunner.CheckPublicHealthAsync(FrpPublicUrl)
             : Task.FromResult(false);
+        // Capture the generation before the await: a ResetFallbackStreaks()
+        // during the probes (mode/primary change, Start/Stop All) makes these
+        // results stale — they must not pollute the freshly reset counters.
+        var generation = _fallbackGeneration;
         var results = await Task.WhenAll(cfTask, frpTask);
         var cloudflareOk = results[0];
         var frpOk = results[1];
 
         // Re-validate after the await: the user may have stopped a tunnel or
         // left Fallback mode while the probes were in flight.
-        if (TunnelMode != "Fallback" || (!IsTunnelRunning && !IsFrpRunning))
+        if (generation != _fallbackGeneration ||
+            TunnelMode != "Fallback" || (!IsTunnelRunning && !IsFrpRunning))
         {
             return;
         }
 
-        _cloudflareFailStreak = cloudflareOk ? 0 : _cloudflareFailStreak + 1;
+        // Quick Tunnel still waiting for its URL is NOT a failure: the probe
+        // was skipped above, so leave the Cloudflare streaks untouched
+        // instead of counting a warm-up state as a failed health check.
+        var cloudflareWaitingForUrl = !UseNamedTunnel && !cloudflareProbe;
+        if (!cloudflareWaitingForUrl)
+        {
+            _cloudflareFailStreak = cloudflareOk ? 0 : _cloudflareFailStreak + 1;
+            _cloudflareOkStreak = cloudflareOk ? _cloudflareOkStreak + 1 : 0;
+        }
+
         _frpFailStreak = frpOk ? 0 : _frpFailStreak + 1;
-        _cloudflareOkStreak = cloudflareOk ? _cloudflareOkStreak + 1 : 0;
         _frpOkStreak = frpOk ? _frpOkStreak + 1 : 0;
 
         var primaryIsCloudflare = string.Equals(FallbackPrimary, "Frp", StringComparison.OrdinalIgnoreCase) == false;
@@ -1215,8 +1374,21 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var primaryName = primaryIsCloudflare ? "Cloudflare" : "Frp";
         var backupOk = primaryIsCloudflare ? frpOk : cloudflareOk;
         var primaryRunning = primaryIsCloudflare ? IsTunnelRunning : IsFrpRunning;
+        var backupRunning = primaryIsCloudflare ? IsFrpRunning : IsTunnelRunning;
+        var primaryOk = primaryIsCloudflare ? cloudflareOk : frpOk;
 
-        if (_activeTunnel == primaryName && !primaryRunning && backupOk)
+        if (_activeTunnel == backupName && !backupRunning && primaryOk)
+        {
+            // Symmetric to the instant failover above: the backup process is
+            // already dead and the primary is healthy - switch back at once
+            // instead of waiting 3 recovery ticks (~15s).
+            _activeTunnel = primaryName;
+            ResetFallbackStreaks();
+            RefreshTunnelUrl();
+            AppendLog("Tunnel", $"Fallback: {backupName} process exited - switched active tunnel back to {primaryName} immediately (hot standby, no restart).", "Tunnel");
+            ShowToast($"{backupName} tunnel exited - switched back to {primaryName}.");
+        }
+        else if (_activeTunnel == primaryName && !primaryRunning && backupOk)
         {
             // Primary process is already dead and the backup is healthy: switch
             // immediately instead of waiting 3 ticks (~15s).
@@ -1707,7 +1879,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         var disk = SettingsService.Load();
         _settings = new AppSettings
         {
-            RepoPath = PortablePaths.ResolveRepoPath(RepoPath),
+            // Store an empty path when the repo is the portable default: the
+            // settings file then stays portable when the app folder moves.
+            RepoPath = string.Equals(PortablePaths.ResolveRepoPath(RepoPath), PortablePaths.DefaultRepoPath, StringComparison.OrdinalIgnoreCase)
+                ? string.Empty
+                : RepoPath.Trim(),
             TunnelName = TunnelName.Trim(),
             UseNamedTunnel = UseNamedTunnel,
             PublicUrl = PublicUrl.Trim(),
@@ -1846,6 +2022,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        // Do not schedule the swap while another operation (Start/Stop All)
+        // is in flight: StopAllAsync would return early on the IsBusy guard
+        // and the swap script could run while child processes are still up.
+        if (IsBusy)
+        {
+            ShowToast("Another operation is in progress - try the update again in a moment.");
+            return;
+        }
+
         IsDownloadingUpdate = true;
         UpdateProgress = 0;
         UpdateStatusText = $"Downloading MCPilotUI {LatestVersionTag}...";
@@ -1871,7 +2056,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             }
 
             ShowToast("Restarting to apply update...");
-            await StopAllAsync();
+            // StopAllCoreAsync (no IsBusy guard): the swap script is already
+            // scheduled, so the children must actually be stopped before exit.
+            await StopAllCoreAsync();
             await Task.Delay(400);
             App.ExitApp();
         }
@@ -1895,7 +2082,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         string url;
         var active = ActiveTunnelUrl;
         if ((IsTunnelRunning || IsFrpRunning) &&
-            active.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+            (active.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+             active.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) &&
             active.EndsWith("/mcp", StringComparison.OrdinalIgnoreCase))
         {
             url = active[..^4] + "/health";
@@ -1924,6 +2112,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         await topLevel.Clipboard.SetTextAsync(TunnelUrl);
         ShowToast("MCP URL copied.");
+    }
+
+    [RelayCommand]
+    private async Task CopyActiveUrlAsync()
+    {
+        var topLevel = GetMainTopLevel();
+        if (topLevel?.Clipboard is null)
+        {
+            ShowToast("Clipboard is unavailable.");
+            return;
+        }
+
+        await topLevel.Clipboard.SetTextAsync(ActiveTunnelUrl);
+        ShowToast("Active MCP URL copied.");
     }
 
     [RelayCommand]
@@ -2009,3 +2211,4 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return true;
     }
 }
+

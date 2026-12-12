@@ -28,8 +28,16 @@ public static class CloudflareService
     public static string ConfigArgs() =>
         File.Exists(ConfigPath) ? $"--config \"{ConfigPath}\" " : string.Empty;
 
+    /// <summary>Same as ConfigArgs() but as an argument list (no quoting).</summary>
+    public static IEnumerable<string> ConfigArgsList() =>
+        File.Exists(ConfigPath) ? new[] { "--config", ConfigPath } : Array.Empty<string>();
+
     public static string OriginCertArgs() =>
         File.Exists(CertPath) ? $"--origincert \"{CertPath}\" " : string.Empty;
+
+    /// <summary>Same as OriginCertArgs() but as an argument list (no quoting).</summary>
+    public static IEnumerable<string> OriginCertArgsList() =>
+        File.Exists(CertPath) ? new[] { "--origincert", CertPath } : Array.Empty<string>();
 
     /// <summary>Mengekstrak UUID tunnel dari keluaran CLI cloudflared.</summary>
     public static string? ParseTunnelId(string? output)
@@ -147,9 +155,10 @@ public static class CloudflareService
         try
         {
             var cloudflared = PortablePaths.ResolveCloudflaredExe();
+            var args = OriginCertArgsList().Concat(new[] { "tunnel", "list", "--output", "json" });
             var (exit, output) = await ProcessRunner.RunCommandAsync(
                 cloudflared,
-                OriginCertArgs() + "tunnel list --output json",
+                args,
                 PortablePaths.DataRoot,
                 null,
                 timeoutSeconds: 120);
@@ -282,7 +291,10 @@ public static class CloudflareService
             return (false, "config.yml has no credentials-file: " + configPath);
         }
 
-        if (!File.Exists(creds))
+        // A credentials-file written as a relative path (see WriteTunnelConfig)
+        // is resolved against the portable folder, not the process CWD.
+        var credsPath = Path.IsPathRooted(creds) ? creds : Path.Combine(PortableDir, creds);
+        if (!File.Exists(credsPath))
         {
             return (false, $"Credentials file not found: {creds} (referenced by {configPath})");
         }
@@ -367,10 +379,28 @@ public static class CloudflareService
     public static string WriteTunnelConfig(string tunnelName, string domain, int port, string credentialsFile, string? tunnelId = null)
     {
         Directory.CreateDirectory(PortableDir);
+        // Store the credentials path relative to the portable folder when it
+        // lives inside it: an absolute path breaks portability when the whole
+        // app folder moves to another drive/folder.
+        var credsValue = credentialsFile;
+        try
+        {
+            var fullCreds = Path.GetFullPath(credentialsFile);
+            var fullPortable = Path.GetFullPath(PortableDir);
+            if (fullCreds.StartsWith(fullPortable, StringComparison.OrdinalIgnoreCase))
+            {
+                credsValue = Path.GetRelativePath(PortableDir, fullCreds);
+            }
+        }
+        catch
+        {
+            credsValue = credentialsFile;
+        }
+
         var lines = new[]
         {
             "tunnel: " + (string.IsNullOrWhiteSpace(tunnelId) ? tunnelName.Trim() : tunnelId.Trim()),
-            "credentials-file: " + credentialsFile,
+            "credentials-file: " + credsValue,
             "ingress:",
             "  - hostname: " + domain.Trim(),
             "    service: http://127.0.0.1:" + port,
@@ -448,12 +478,21 @@ public static class CloudflareService
         log("Opening browser for manual Cloudflare login...");
         log("Certificate will be stored in data\\cloudflared\\cert.pem.");
 
+        var loginArgs = ConfigArgsList().Concat(new[] { "tunnel", "login" });
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             cloudflared,
-            ConfigArgs() + "tunnel login",
+            loginArgs,
             PortableDir,
             log,
             timeoutSeconds: 600);
+
+        // If the login itself failed (user cancelled / browser closed), do NOT
+        // copy an old cert.pem from the system profile: that would report a
+        // successful login that never happened.
+        if (exit != 0)
+        {
+            return (false, $"Login did not finish (exit {exit}). cert.pem was not created. Output: {output.Trim()}");
+        }
 
         // Jika cloudflared menulis cert.pem ke folder profil default, salin ke folder portable
         var defaultCert = Path.Combine(SystemDefaultCloudflaredDir, "cert.pem");
@@ -593,3 +632,4 @@ public static class CloudflareService
             ? new string('*', secret.Length)
             : secret[..5] + new string('*', 10) + secret[^5..];
 }
+

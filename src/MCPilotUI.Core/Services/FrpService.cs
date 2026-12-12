@@ -50,7 +50,9 @@ public static class FrpService
             throw new ArgumentOutOfRangeException(nameof(localPort), "frp local port must be between 1 and 65535.");
         }
 
-        var safeSubdomain = (subdomain ?? string.Empty).Trim();
+        // Subdomains are case-insensitive in frp; normalise to lowercase so
+        // "MCP" and "mcp" never produce two different proxy names/URLs.
+        var safeSubdomain = (subdomain ?? string.Empty).Trim().ToLowerInvariant();
         var proxyName = string.IsNullOrWhiteSpace(safeSubdomain) ? "mcp" : "mcp-" + safeSubdomain;
         Directory.CreateDirectory(FrpDir);
         var sb = new StringBuilder();
@@ -149,7 +151,7 @@ public static class FrpService
             return (false, "frp subdomain is empty - set it in Settings > Tunnel.");
         }
 
-        var sub = subdomain.Trim();
+        var sub = subdomain.Trim().ToLowerInvariant();
         if (sub.Length > 63 || sub.StartsWith('-') || sub.EndsWith('-') ||
             sub.Any(c => !(char.IsAsciiLetterOrDigit(c) || c == '-')))
         {
@@ -209,3 +211,4 @@ public static class FrpService
         return false;
     }
 }
+

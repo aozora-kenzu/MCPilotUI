@@ -105,7 +105,68 @@ public sealed class PortableToolsService
         return result;
     }
 
-    /// <summary>Mengunduh file dengan laporan progres (ukuran, persen, kecepatan, ETA).</summary>
+    /// <summary>Checks whether a portable tool binary actually runs
+    /// (not just "the file exists"): a corrupt/partial binary must not be
+    /// treated as a healthy tool.</summary>
+    public static async Task<bool> IsPortableToolHealthyAsync(string exe) =>
+        await ProcessRunner.GetVersionAsync(exe) is not null;
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best effort cleanup.
+        }
+    }
+
+    /// <summary>Verifies a downloaded frp zip against the official SHA-256
+    /// checksums published by the frp project (frp_{version}_checksums.txt).</summary>
+    public async Task<(bool Ok, string Detail)> VerifyFrpZipChecksumAsync(string zipPath)
+    {
+        try
+        {
+            var checksumsUrl = $"https://github.com/fatedier/frp/releases/download/v{FrpService.FrpVersion}/frp_{FrpService.FrpVersion}_checksums.txt";
+            var text = await Http.GetStringAsync(checksumsUrl);
+            string? expected = null;
+            foreach (var line in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && string.Equals(parts[1].Trim(), FrpService.FrpZipFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    expected = parts[0].Trim().ToLowerInvariant();
+                    break;
+                }
+            }
+
+            if (expected is null)
+            {
+                return (false, "frp checksum file does not list " + FrpService.FrpZipFileName + ".");
+            }
+
+            await using var stream = File.OpenRead(zipPath);
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            var hash = Convert.ToHexString(await sha.ComputeHashAsync(stream)).ToLowerInvariant();
+            return hash == expected
+                ? (true, "frp zip SHA-256 verified.")
+                : (false, "frp zip SHA-256 mismatch - download may be corrupted.");
+        }
+        catch (Exception ex)
+        {
+            return (false, "frp zip checksum verification failed: " + ex.Message);
+        }
+    }
+
+    /// <summary>Mengunduh file dengan laporan progres (ukuran, persen, kecepatan, ETA).
+    /// Downloads go to a .downloading file first and are moved into place only
+    /// after the full stream completes, so an interrupted download never leaves
+    /// a half-written binary that looks "present" to the next run.</summary>
     public async Task DownloadFileAsync(
         string url,
         string destination,
@@ -114,12 +175,13 @@ public sealed class PortableToolsService
         CancellationToken token)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var tempPath = destination + ".downloading";
         using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
 
         var total = response.Content.Headers.ContentLength ?? -1;
         await using var stream = await response.Content.ReadAsStreamAsync(token);
-        await using var file = File.Create(destination);
+        await using var file = File.Create(tempPath);
 
         var buffer = new byte[81920];
         long read = 0;
@@ -152,6 +214,10 @@ public sealed class PortableToolsService
         }
 
         Report(force: true);
+        // Close the temp file before moving it: on Windows a move of an
+        // open file fails with an IOException.
+        await file.DisposeAsync();
+        File.Move(tempPath, destination, overwrite: true);
     }
 
     /// <summary>Menentukan versi Node.js 22.x terbaru dari index resmi, fallback ke versi ter-pin.</summary>
@@ -222,7 +288,14 @@ public sealed class PortableToolsService
         if (PortablePaths.HasPortableNode)
         {
             var existingVersion = await ProcessRunner.GetVersionAsync(PortablePaths.NodeExe);
-            return (existingVersion is not null, "Node.js already present: " + (existingVersion ?? "?"));
+            if (existingVersion is not null)
+            {
+                return (true, "Node.js already present: " + existingVersion);
+            }
+
+            // A present-but-broken binary must not block a fresh download.
+            TryDeleteFile(PortablePaths.NodeExe);
+            log("Node.js portable file is corrupt (version check failed) - re-downloading.");
         }
 
         var version = await ResolveNodeVersionAsync();
@@ -279,7 +352,13 @@ public sealed class PortableToolsService
         if (PortablePaths.HasPortableCloudflared)
         {
             var existingVersion = await ProcessRunner.GetVersionAsync(PortablePaths.CloudflaredExe);
-            return (existingVersion is not null, "cloudflared already present: " + (existingVersion ?? "?"));
+            if (existingVersion is not null)
+            {
+                return (true, "cloudflared already present: " + existingVersion);
+            }
+
+            TryDeleteFile(PortablePaths.CloudflaredExe);
+            log("cloudflared portable file is corrupt (version check failed) - re-downloading.");
         }
 
         var url = await ResolveGitHubAssetAsync("cloudflare", "cloudflared", "cloudflared-windows-amd64.exe")
@@ -311,7 +390,13 @@ public sealed class PortableToolsService
         if (PortablePaths.HasPortableFrpc)
         {
             var existingVersion = await ProcessRunner.GetVersionAsync(PortablePaths.FrpcExe);
-            return (existingVersion is not null, "frpc already present: " + (existingVersion ?? "?"));
+            if (existingVersion is not null)
+            {
+                return (true, "frpc already present: " + existingVersion);
+            }
+
+            TryDeleteFile(PortablePaths.FrpcExe);
+            log("frpc portable file is corrupt (version check failed) - re-downloading.");
         }
 
         log("Downloading frpc portable (~20 MB)...");
@@ -324,6 +409,15 @@ public sealed class PortableToolsService
         {
             return (false, "frpc download failed: " + ex.Message);
         }
+
+        var (checksumOk, checksumDetail) = await VerifyFrpZipChecksumAsync(zipPath);
+        if (!checksumOk)
+        {
+            TryDeleteFile(zipPath);
+            return (false, checksumDetail);
+        }
+
+        log(checksumDetail);
 
         try
         {
@@ -365,7 +459,13 @@ public sealed class PortableToolsService
         if (PortablePaths.HasPortableGit)
         {
             var existingVersion = await ProcessRunner.GetVersionAsync(PortablePaths.GitExe!);
-            return (existingVersion is not null, "Git already present: " + (existingVersion ?? "?"));
+            if (existingVersion is not null)
+            {
+                return (true, "Git already present: " + existingVersion);
+            }
+
+            TryDeleteFile(PortablePaths.GitExe!);
+            log("PortableGit file is corrupt (version check failed) - re-downloading.");
         }
 
         var fileName = $"PortableGit-{FallbackGitVersion}-64-bit.7z.exe";
@@ -391,7 +491,7 @@ public sealed class PortableToolsService
         Directory.CreateDirectory(PortablePaths.GitDir);
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             sfxPath,
-            $"-y -o\"{PortablePaths.GitDir}\"",
+            new[] { "-y", "-o" + PortablePaths.GitDir },
             PortablePaths.DataRoot,
             log,
             timeoutSeconds: 600);
@@ -435,3 +535,4 @@ public sealed class PortableToolsService
         }
     }
 }
+

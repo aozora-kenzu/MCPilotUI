@@ -335,6 +335,10 @@ public partial class SetupViewModel : ObservableObject
         }
     }
 
+    /// <summary>Cancels any in-flight tool download. Called by
+    /// MainViewModel.Shutdown() so a download cannot outlive the app.</summary>
+    public void CancelDownloads() => _cts?.Cancel();
+
     [RelayCommand]
     private void CancelDownload() => _cts?.Cancel();
 
@@ -622,3 +626,4 @@ public partial class SetupViewModel : ObservableObject
     [RelayCommand]
     private void OpenDataFolder() => _parent.OpenPathCommand.Execute(PortablePaths.DataRoot);
 }
+

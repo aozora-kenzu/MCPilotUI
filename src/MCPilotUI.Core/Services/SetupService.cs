@@ -30,7 +30,7 @@ public sealed class SetupService
         log("Cloning MCP server repository (this can take a minute)...");
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             git,
-            $"clone \"{RepoUrl}\" \"{folder}\"",
+            new[] { "clone", RepoUrl, folder },
             parent,
             log,
             timeoutSeconds: 600);
@@ -98,9 +98,10 @@ public sealed class SetupService
 
         var startedAt = DateTime.UtcNow;
         log($"Creating tunnel '{tunnelName}'...");
+        var createArgs = CloudflareService.OriginCertArgsList().Concat(new[] { "tunnel", "create", tunnelName });
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             cloudflared,
-            CloudflareService.OriginCertArgs() + $"tunnel create \"{tunnelName}\"",
+            createArgs,
             PortablePaths.DataRoot,
             log,
             timeoutSeconds: 300);
@@ -134,9 +135,10 @@ public sealed class SetupService
 
         // Route DNS berdasarkan Tunnel ID agar tidak salah menunjuk tunnel lama (Error 1033)
         log($"Routing DNS '{domain}' to tunnel ID {tunnelId}...");
+        var routeArgs = CloudflareService.OriginCertArgsList().Concat(new[] { "tunnel", "route", "dns", tunnelId, domain });
         var (exit2, output2) = await ProcessRunner.RunCommandAsync(
             cloudflared,
-            CloudflareService.OriginCertArgs() + $"tunnel route dns \"{tunnelId}\" \"{domain}\"",
+            routeArgs,
             PortablePaths.DataRoot,
             log,
             timeoutSeconds: 300);
@@ -195,3 +197,4 @@ public sealed class SetupService
         return (true, $"MCP healthy: {health.Status} - {health.ToolCount} tools. Roots: {string.Join(", ", health.AllowedRoots)}");
     }
 }
+

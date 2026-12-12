@@ -115,7 +115,7 @@ public static class ToolPatchService
 
         try
         {
-            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, $"- \"{repoPath}\"", script);
+            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, new[] { "-", repoPath }, script);
             var line = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
             try
             {
@@ -163,7 +163,7 @@ public static class ToolPatchService
 
         try
         {
-            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, $"- \"{repoPath}\" \"{listArg}\"", script);
+            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, new[] { "-", repoPath, listArg }, script);
             var line = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
             try
             {
@@ -199,19 +199,22 @@ public static class ToolPatchService
 
     private static async Task<(int ExitCode, string Output, string Error)> RunNodeStdinAsync(
         string nodeExe,
-        string arguments,
+        IEnumerable<string> arguments,
         string script)
     {
         var startInfo = new ProcessStartInfo
         {
             FileName = nodeExe,
-            Arguments = arguments,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
 
         using var process = new Process { StartInfo = startInfo };
         process.Start();
@@ -226,3 +229,4 @@ public static class ToolPatchService
         return (process.ExitCode, outTask.Result, errTask.Result);
     }
 }
+

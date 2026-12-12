@@ -1,8 +1,10 @@
+using System.IO.Pipes;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform;
+using Avalonia.Threading;
 using MCPilotUI.App.ViewModels;
 using MCPilotUI.App.Views;
 
@@ -33,6 +35,22 @@ public partial class App : Application
     public static void ExitApp()
     {
         IsExiting = true;
+        StopShowWindowPipeServer();
+        // Hide the tray icon first: otherwise Windows can leave a ghost icon
+        // until the user hovers over it.
+        try
+        {
+            if (Tray is not null)
+            {
+                Tray.IsVisible = false;
+                Tray = null;
+            }
+        }
+        catch
+        {
+            // Never block exit on tray cleanup.
+        }
+
         CurrentViewModel?.Shutdown();
         if (Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
@@ -58,6 +76,8 @@ public partial class App : Application
                 IsExiting = true;
                 CurrentViewModel?.Shutdown();
             };
+
+            StartShowWindowPipeServer();
 
             if (vm.ShowTrayIcon)
             {
@@ -118,13 +138,21 @@ public partial class App : Application
             stopMcp.Click += (_, _) => vm.StopMcpCommand.Execute(null);
             menu.Items.Add(stopMcp);
 
-            var startTunnel = new NativeMenuItem("Start Tunnel");
+            var startTunnel = new NativeMenuItem("Start Cloudflare Tunnel");
             startTunnel.Click += (_, _) => vm.StartTunnelCommand.Execute(null);
             menu.Items.Add(startTunnel);
 
-            var stopTunnel = new NativeMenuItem("Stop Tunnel");
+            var stopTunnel = new NativeMenuItem("Stop Cloudflare Tunnel");
             stopTunnel.Click += (_, _) => vm.StopTunnelCommand.Execute(null);
             menu.Items.Add(stopTunnel);
+
+            var startFrp = new NativeMenuItem("Start frp Tunnel");
+            startFrp.Click += (_, _) => vm.StartFrpCommand.Execute(null);
+            menu.Items.Add(startFrp);
+
+            var stopFrp = new NativeMenuItem("Stop frp Tunnel");
+            stopFrp.Click += (_, _) => vm.StopFrpCommand.Execute(null);
+            menu.Items.Add(stopFrp);
 
             menu.Items.Add(new NativeMenuItemSeparator());
 
@@ -142,6 +170,59 @@ public partial class App : Application
         {
             Tray = null;
         }
+    }
+
+    private static CancellationTokenSource? _showWindowPipeCts;
+
+    /// <summary>Listens on a local named pipe for "show" signals from a
+    /// second instance. Runs on a background task; never blocks the UI.</summary>
+    private static void StartShowWindowPipeServer()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _showWindowPipeCts = cts;
+        _ = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                try
+                {
+                    using var server = new NamedPipeServerStream(
+                        "MCPilotUI-ShowWindow", PipeDirection.In, 1,
+                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                    await server.WaitForConnectionAsync(cts.Token);
+                    _ = await server.ReadAsync(new byte[1], cts.Token);
+                    Dispatcher.UIThread.Post(ShowMainWindow);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                    // A failed pipe attempt must not kill the server loop.
+                    await Task.Delay(200, CancellationToken.None);
+                }
+            }
+        });
+    }
+
+    private static void StopShowWindowPipeServer()
+    {
+        try
+        {
+            _showWindowPipeCts?.Cancel();
+        }
+        catch
+        {
+            // Ignore cancellation errors during exit.
+        }
+
+        _showWindowPipeCts = null;
     }
 
     private void UpdateTrayVisibility(MainViewModel vm)
@@ -163,3 +244,4 @@ public partial class App : Application
         }
     }
 }
+

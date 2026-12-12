@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using MCPilotUI.Core.Models;
 using MCPilotUI.Core.Services;
 
@@ -159,6 +162,31 @@ public sealed class CoreServicesTests : IDisposable
         var masked = CloudflareService.MaskAuthSecret("abcde1234567890vwxyz");
         Assert.Equal("abcde**********vwxyz", masked);
         Assert.DoesNotContain("1234567890", masked);
+    }
+
+    [Fact]
+    public void CloudflareService_ConfigArgsListPointsToPortableConfig()
+    {
+        // Regresi bug 503: Named Tunnel harus di-start dengan --config
+        // data\cloudflared\config.yml. Tanpa itu cloudflared mencari config di
+        // %USERPROFILE%\.cloudflared, tidak menemukan ingress, dan mengembalikan
+        // 503 "No ingress rules were defined" untuk semua request.
+        Assert.Empty(CloudflareService.ConfigArgsList());
+
+        var tunnelId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        var domain = string.Concat("mcp", ".", "example", ".", "test");
+        Directory.CreateDirectory(PortablePaths.CloudflaredDir);
+        var credsPath = Path.Combine(PortablePaths.CloudflaredDir, tunnelId + ".json");
+        File.WriteAllText(credsPath, """{"AccountTag":"acc-123456","TunnelID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}""");
+        File.WriteAllText(PortablePaths.CloudflaredCertPath, "dummy-cert");
+        CloudflareService.WriteTunnelConfig("mcp-local", domain, 8787, credsPath, tunnelId);
+
+        var configArgs = CloudflareService.ConfigArgsList().ToList();
+        Assert.Equal(["--config", PortablePaths.CloudflaredConfigPath], configArgs);
+        Assert.Contains("--config", CloudflareService.ConfigArgs());
+
+        var certArgs = CloudflareService.OriginCertArgsList().ToList();
+        Assert.Equal(["--origincert", PortablePaths.CloudflaredCertPath], certArgs);
     }
 
     [Fact]
@@ -394,6 +422,95 @@ public sealed class CoreServicesTests : IDisposable
     }
 
     [Fact]
+    public void FrpService_BuildFrpcConfigLowercasesSubdomain()
+    {
+        // Review fix round 3: "MCP" and "mcp" must produce the same proxy.
+        var configPath = FrpService.BuildFrpcConfig("10.0.0.1", 7000, "test-token-1234", "MCP", 8787);
+        var content = File.ReadAllText(configPath);
+        Assert.Contains("subdomain = \"mcp\"", content);
+        Assert.Contains("name = \"mcp-mcp\"", content);
+    }
+
+    [Fact]
+    public void AppUpdateService_ParseChecksumTextStripsBom()
+    {
+        // Review fix round 3: Trim() alone does not remove U+FEFF.
+        var hash = new string('a', 64);
+        Assert.Equal(hash, AppUpdateService.ParseChecksumText("\uFEFF" + hash + "  MCPilotUI.exe"));
+        Assert.Equal(hash, AppUpdateService.ParseChecksumText(hash + "\n"));
+        Assert.Equal(string.Empty, AppUpdateService.ParseChecksumText(null));
+    }
+
+    [Fact]
+    public void ProcessRunner_ResolveExecutableFullPathFindsOnPath()
+    {
+        // dotnet is on PATH wherever the tests run.
+        var dotnet = ProcessRunner.ResolveExecutableFullPath("dotnet");
+        Assert.NotNull(dotnet);
+        Assert.True(Path.IsPathRooted(dotnet));
+        Assert.True(File.Exists(dotnet));
+        Assert.Null(ProcessRunner.ResolveExecutableFullPath("definitely-not-a-real-exe-xyz"));
+        Assert.Null(ProcessRunner.ResolveExecutableFullPath(""));
+    }
+
+    [Fact]
+    public async Task ProcessRunner_CheckPublicHealthAsyncValidatesJsonBody()
+    {
+        // Review fix round 3: a 200 with HTML (or status != ok) is not healthy.
+        var okBody = "{\"status\": \"ok\", \"tools\": []}";
+        Assert.True(await CheckPublicHealthAgainstBodyAsync(okBody));
+        Assert.False(await CheckPublicHealthAgainstBodyAsync("<html><body>proxy error</body></html>"));
+        Assert.False(await CheckPublicHealthAgainstBodyAsync("{\"status\": \"error\"}"));
+        Assert.False(await CheckPublicHealthAgainstBodyAsync("not json at all"));
+    }
+
+    private static async Task<bool> CheckPublicHealthAgainstBodyAsync(string body)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var serve = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            var buffer = new byte[4096];
+            _ = await stream.ReadAsync(buffer);
+            var payload = Encoding.UTF8.GetBytes(body);
+            var header = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                payload.Length + "\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(header);
+            await stream.WriteAsync(payload);
+        });
+        try
+        {
+            return await ProcessRunner.CheckPublicHealthAsync($"http://127.0.0.1:{port}");
+        }
+        finally
+        {
+            listener.Stop();
+            await serve;
+        }
+    }
+
+    [Fact]
+    public async Task SettingsService_SaveIsAtomicUnderParallelWrites()
+    {
+        // Review fix round 3: concurrent saves must not leave a truncated
+        // settings.json or stray temp files behind.
+        var tasks = Enumerable.Range(0, 20).Select(i => Task.Run(() =>
+        {
+            var settings = new AppSettings { TunnelMode = "Frp", McpPort = 8787 + i % 10 };
+            SettingsService.Save(settings);
+        })).ToArray();
+        await Task.WhenAll(tasks);
+        var loaded = SettingsService.Load();
+        Assert.NotNull(loaded);
+        Assert.True(File.Exists(PortablePaths.SettingsPath));
+        Assert.Empty(Directory.GetFiles(PortablePaths.DataRoot, "settings.json.*.tmp"));
+    }
+
+    [Fact]
     public void FrpService_BuildFrpcConfigHandlesNullInputsAndRejectsBadPorts()
     {
         // Null inputs must not throw NullReferenceException (review fix round 2).
@@ -404,3 +521,4 @@ public sealed class CoreServicesTests : IDisposable
         Assert.Throws<ArgumentOutOfRangeException>(() => FrpService.BuildFrpcConfig("10.0.0.1", 7000, "abc123", "mcp", 70000));
     }
 }
+

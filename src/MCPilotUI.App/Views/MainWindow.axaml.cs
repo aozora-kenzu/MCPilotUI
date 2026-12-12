@@ -207,6 +207,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        // A shutdown requested by Windows or by the application itself must
+        // never be cancelled into the tray: the OS is going away.
+        if (e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
+        {
+            (DataContext as MainViewModel)?.Shutdown();
+            return;
+        }
+
         if (DataContext is not MainViewModel vm || !vm.MinimizeToTray || !App.IsTrayVisible)
         {
             // Real close (not minimize-to-tray): stop all child processes first.
@@ -370,3 +378,4 @@ public partial class MainWindow : Window
         }
     }
 }
+
