@@ -348,6 +348,13 @@ public sealed class PortableToolsService
         {
             await DownloadFileAsync(url, zipPath, fileName, progress, token);
         }
+        catch (OperationCanceledException)
+        {
+            // Pembatalan harus diteruskan, bukan ditelan jadi "download
+            // failed": DownloadToolsAsync menangkapnya sebagai
+            // "Download cancelled.".
+            throw;
+        }
         catch (Exception ex)
         {
             return (false, "Node.js download failed: " + ex.Message);
@@ -410,6 +417,13 @@ public sealed class PortableToolsService
         {
             await DownloadFileAsync(url, PortablePaths.CloudflaredExe, "cloudflared-windows-amd64.exe", progress, token);
         }
+        catch (OperationCanceledException)
+        {
+            // Pembatalan harus diteruskan, bukan ditelan jadi "download
+            // failed": DownloadToolsAsync menangkapnya sebagai
+            // "Download cancelled.".
+            throw;
+        }
         catch (Exception ex)
         {
             return (false, "cloudflared download failed: " + ex.Message);
@@ -444,6 +458,13 @@ public sealed class PortableToolsService
         try
         {
             await DownloadFileAsync(FrpService.FrpDownloadUrl, zipPath, FrpService.FrpZipFileName, progress, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Pembatalan harus diteruskan, bukan ditelan jadi "download
+            // failed": DownloadToolsAsync menangkapnya sebagai
+            // "Download cancelled.".
+            throw;
         }
         catch (Exception ex)
         {
@@ -537,6 +558,13 @@ public sealed class PortableToolsService
         try
         {
             await DownloadFileAsync(url, sfxPath, fileName, progress, token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Pembatalan harus diteruskan, bukan ditelan jadi "download
+            // failed": DownloadToolsAsync menangkapnya sebagai
+            // "Download cancelled.".
+            throw;
         }
         catch (Exception ex)
         {
