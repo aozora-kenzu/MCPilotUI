@@ -16,9 +16,24 @@ Built with <strong>.NET 10</strong> + <strong>Avalonia UI 12</strong> &middot; Z
 </p>
 
 <p>
-  <a href="https://github.com/aozora-kenzu/MCPilotUI/actions/workflows/ci.yml"><img src="https://badges.botsec.dev/github/actions/workflow/status/aozora-kenzu/MCPilotUI/ci.yml" alt="CI" /></a>
-  <a href="https://github.com/aozora-kenzu/MCPilotUI/releases"><img src="https://badges.botsec.dev/github/v/release/aozora-kenzu/MCPilotUI" alt="Release" /></a>
-  <a href="https://github.com/aozora-kenzu/MCPilotUI/commits/main"><img src="https://badges.botsec.dev/github/last-commit/aozora-kenzu/MCPilotUI" alt="Last commit" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/actions/workflows/ci.yml"><img src="https://badges.botsec.dev/github/actions/workflow/status/aozora-kenzu/MCPilotUI/ci.yml?logo=githubactions" alt="CI" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/actions/workflows/release.yml"><img src="https://badges.botsec.dev/github/actions/workflow/status/aozora-kenzu/MCPilotUI/release.yml?logo=githubactions&amp;label=release" alt="Release build" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/releases"><img src="https://badges.botsec.dev/github/v/release/aozora-kenzu/MCPilotUI?logo=github" alt="Release" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/commits/main"><img src="https://badges.botsec.dev/github/last-commit/aozora-kenzu/MCPilotUI?logo=github" alt="Last commit" /></a>
+</p>
+
+<p>
+  <a href="LICENSE"><img src="https://badges.botsec.dev/github/license/aozora-kenzu/MCPilotUI?logo=github" alt="License" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/releases"><img src="https://badges.botsec.dev/github/downloads/aozora-kenzu/MCPilotUI/total?logo=github" alt="Total downloads" /></a>
+  <img src="https://badges.botsec.dev/badge/Windows-10%2F11-0078D4" alt="Windows 10/11" />
+  <img src="https://badges.botsec.dev/badge/.NET-10-512BD4?logo=dotnet" alt=".NET 10" />
+  <img src="https://badges.botsec.dev/badge/Avalonia-12.2-3fb950?logo=avaloniaui" alt="Avalonia 12.2" />
+</p>
+
+<p>
+  <a href="https://t.me/AozoraKZ"><img src="https://badges.botsec.dev/badge/Telegram-2CA5E0?logo=telegram" alt="Telegram" /></a>
+  <a href="mailto:aozora@botsec.dev"><img src="https://badges.botsec.dev/badge/Email-D14836?logo=gmail" alt="Email" /></a>
+  <a href="https://botsec.dev"><img src="https://badges.botsec.dev/badge/Website-58a6ff?logo=googlechrome" alt="Website" /></a>
 </p>
 
 </div>
