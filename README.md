@@ -15,6 +15,12 @@ Built with <strong>.NET 10</strong> + <strong>Avalonia UI 12</strong> &middot; Z
   <a href="LICENSE"><code>MIT License</code></a>
 </p>
 
+<p>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/actions/workflows/ci.yml"><img src="https://badges.botsec.dev/github/actions/workflow/status/aozora-kenzu/MCPilotUI/ci.yml" alt="CI" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/releases"><img src="https://badges.botsec.dev/github/v/release/aozora-kenzu/MCPilotUI" alt="Release" /></a>
+  <a href="https://github.com/aozora-kenzu/MCPilotUI/commits/main"><img src="https://badges.botsec.dev/github/last-commit/aozora-kenzu/MCPilotUI" alt="Last commit" /></a>
+</p>
+
 </div>
 
 ---
