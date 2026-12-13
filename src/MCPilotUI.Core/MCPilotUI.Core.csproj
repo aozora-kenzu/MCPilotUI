@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RootNamespace>MCPilotUI.Core</RootNamespace>
-    <Version>1.1.1</Version>
+    <Version>1.1.2</Version>
     <Authors>Aozora Kenzu</Authors>
     <Company>AKZ Team</Company>
     <Product>MCPilotUI</Product>

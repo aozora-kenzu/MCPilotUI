@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
@@ -1562,6 +1563,92 @@ public sealed class CoreServicesTests : IDisposable
 
         mp.Dispose();
         Assert.False(mp.Start(PortablePaths.ResolveNodeExe(), ["-v"], _tempRoot, (_, _) => { }));
+    }
+
+    [Fact]
+    public void AppUpdateService_BuildUpdateSwapScriptUsesCrlfAndAsciiTemplate()
+    {
+        var script = AppUpdateService.BuildUpdateSwapScript(
+            12345,
+            @"C:\App 100%\MCPilotUI.exe",
+            @"C:\App 100%\MCPilotUI.exe.new",
+            @"C:\App 100%\MCPilotUI.exe.old");
+
+        // Every line break must be CRLF (\r\n); bare LF breaks cmd.exe after chcp 65001.
+        Assert.Contains("\r\n", script);
+        Assert.DoesNotContain("\n", script.Replace("\r\n", string.Empty, StringComparison.Ordinal));
+        // Template must stay pure ASCII (no Unicode dashes in REM comments).
+        Assert.All(script, c => Assert.True(c <= 127, $"Unexpected non-ASCII character U+{(int)c:X4} in swap script."));
+        Assert.Contains(@"set ""TARGET=C:\App 100%%\MCPilotUI.exe""", script);
+        Assert.Contains(@"start """" ""%TARGET%""", script);
+        Assert.Contains(@"(goto) 2>NUL & del /F /Q ""%~f0""", script);
+    }
+
+    [Fact]
+    public async Task AppUpdateService_UpdateSwapScriptExecutesCleanlyOnWindowsCmd()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        foreach (var dirName in new[] { "App (v1.1.2) 100%", "MCPilot \u2014 Test & Dev" })
+        {
+            var appDir = Path.Combine(_tempRoot, dirName);
+            var dlDir = Path.Combine(appDir, "data", "downloads");
+            Directory.CreateDirectory(dlDir);
+
+            var target = Path.Combine(appDir, "MCPilotUI.exe");
+            var staged = Path.Combine(appDir, "MCPilotUI.exe.new");
+            var backup = Path.Combine(appDir, "MCPilotUI.exe.old");
+            var marker = Path.Combine(appDir, "launched.txt");
+            File.WriteAllText(target, "OLD_BINARY");
+            File.WriteAllText(staged, "NEW_BINARY");
+
+            // Start a short-lived dummy process so :wait_exit loops at least once.
+            using var dummy = Process.Start(new ProcessStartInfo
+            {
+                FileName = "ping.exe",
+                Arguments = "-n 2 127.0.0.1",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            })!;
+            var pid = dummy.Id;
+
+            var scriptPath = Path.Combine(dlDir, $"mcpilotui-update-{pid}.cmd");
+            var launchOverride = $"echo LAUNCHED > \"{marker.Replace("%", "%%")}\"";
+            var script = AppUpdateService.BuildUpdateSwapScript(pid, target, staged, backup, launchOverride);
+            File.WriteAllText(scriptPath, script, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            using var cmd = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                WorkingDirectory = appDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                Arguments = $"/d /c \"\"{scriptPath}\"\"",
+            })!;
+
+            var stderrTask = cmd.StandardError.ReadToEndAsync();
+            var stdoutTask = cmd.StandardOutput.ReadToEndAsync();
+            await cmd.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));
+            await dummy.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            var stderr = await stderrTask;
+            _ = await stdoutTask;
+
+            Assert.Equal(0, cmd.ExitCode);
+            Assert.Equal(string.Empty, stderr.Trim());
+            Assert.True(File.Exists(target), $"Target missing for '{dirName}'.");
+            Assert.Equal("NEW_BINARY", File.ReadAllText(target));
+            Assert.False(File.Exists(staged), $"Staged file left behind for '{dirName}'.");
+            Assert.False(File.Exists(backup), $"Backup file left behind for '{dirName}'.");
+            Assert.False(File.Exists(scriptPath), $"Update .cmd left behind for '{dirName}'.");
+            Assert.True(File.Exists(marker), $"Launch command did not run for '{dirName}'.");
+        }
     }
 }
 

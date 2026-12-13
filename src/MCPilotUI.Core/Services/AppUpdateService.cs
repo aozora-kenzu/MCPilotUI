@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using MCPilotUI.Core.Models;
 
@@ -233,6 +234,79 @@ public static class AppUpdateService
         }
     }
 
+    /// <summary>Builds the Windows batch script used to wait for the old process,
+    /// swap the staged executable in place with rollback protection, launch the new
+    /// binary, and self-delete. Always emits CRLF line endings and pure-ASCII commands
+    /// so cmd.exe + chcp 65001 never miscalculates line offsets.</summary>
+    public static string BuildUpdateSwapScript(
+        int pid,
+        string currentExe,
+        string stagedExe,
+        string backupExe,
+        string? launchCommandOverride = null)
+    {
+        // Batch-escape '%': a path containing '%' would otherwise be read
+        // as a batch variable.
+        static string BatchEscape(string value) => value.Replace("%", "%%");
+
+        var launchLine = string.IsNullOrWhiteSpace(launchCommandOverride)
+            ? "start \"\" \"%TARGET%\""
+            : launchCommandOverride;
+
+        var lines = new[]
+        {
+            "@echo off",
+            "chcp 65001 >NUL",
+            "setlocal",
+            $"set \"PID={pid}\"",
+            $"set \"TARGET={BatchEscape(currentExe)}\"",
+            $"set \"STAGED={BatchEscape(stagedExe)}\"",
+            $"set \"BACKUP={BatchEscape(backupExe)}\"",
+            "",
+            "set /a WAIT_TRIES=0",
+            ":wait_exit",
+            "set /a WAIT_TRIES+=1",
+            "REM Abort safely if the old process does not exit within ~60s.",
+            "if %WAIT_TRIES% GEQ 60 goto cleanup",
+            "tasklist /NH /FI \"PID eq %PID%\" 2>NUL | find /I \"%PID%\" >NUL",
+            "if not errorlevel 1 (",
+            "  ping -n 2 127.0.0.1 >NUL",
+            "  goto wait_exit",
+            ")",
+            "",
+            "set /a TRIES=0",
+            "if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >NUL 2>&1",
+            ":swap_exe",
+            "set /a TRIES+=1",
+            "if exist \"%TARGET%\" move /Y \"%TARGET%\" \"%BACKUP%\" >NUL 2>&1",
+            "if exist \"%TARGET%\" (",
+            "  if %TRIES% LSS 20 (",
+            "    ping -n 2 127.0.0.1 >NUL",
+            "    goto swap_exe",
+            "  )",
+            "  goto cleanup",
+            ")",
+            "move /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1",
+            "if errorlevel 1 (",
+            "  if %TRIES% LSS 20 (",
+            "    ping -n 2 127.0.0.1 >NUL",
+            "    goto swap_exe",
+            "  )",
+            "  if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >NUL 2>&1",
+            "  goto cleanup",
+            ")",
+            "",
+            "if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >NUL 2>&1",
+            launchLine,
+            "",
+            ":cleanup",
+            "(goto) 2>NUL & del /F /Q \"%~f0\"",
+            "",
+        };
+
+        return string.Join("\r\n", lines);
+    }
+
     /// <summary>Writes the swap script and starts it. MUST only be called
     /// after the child processes are stopped (UpdateAndRestartAsync calls
     /// StopAllCoreAsync first): the script waits for this process to exit
@@ -257,64 +331,22 @@ public static class AppUpdateService
         // the update must not depend on the system temp folder.
         Directory.CreateDirectory(PortablePaths.DownloadsDir);
         var scriptPath = Path.Combine(PortablePaths.DownloadsDir, $"mcpilotui-update-{pid}.cmd");
-        // Batch-escape '%': a path containing '%' would otherwise be read
-        // as a batch variable.
-        static string BatchEscape(string value) => value.Replace("%", "%%");
-        var script = $"""
-            @echo off
-            chcp 65001 >NUL
-            setlocal
-            set "PID={pid}"
-            set "TARGET={BatchEscape(currentExe)}"
-            set "STAGED={BatchEscape(stagedExe)}"
-            set "BACKUP={BatchEscape(backupExe)}"
-
-            set /a WAIT_TRIES=0
-            :wait_exit
-            set /a WAIT_TRIES+=1
-            REM Bila proses lama tidak kunjung keluar, batalkan update dengan
-            REM aman (goto cleanup) — jangan paksa swap: move pada exe yang
-            REM masih berjalan bisa meluncurkan instance baru yang langsung
-            REM gugur oleh single-instance mutex.
-            if %WAIT_TRIES% GEQ 60 goto cleanup
-            tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
-            if not errorlevel 1 (
-              ping -n 2 127.0.0.1 >NUL
-              goto wait_exit
-            )
-
-            set /a TRIES=0
-            if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
-            :swap_exe
-            set /a TRIES+=1
-            if exist "%TARGET%" move /Y "%TARGET%" "%BACKUP%" >NUL 2>&1
-            move /Y "%STAGED%" "%TARGET%" >NUL 2>&1
-            if errorlevel 1 (
-              if %TRIES% LSS 20 (
-                ping -n 2 127.0.0.1 >NUL
-                goto swap_exe
-              )
-              if exist "%BACKUP%" move /Y "%BACKUP%" "%TARGET%" >NUL 2>&1
-              goto cleanup
-            )
-
-            if exist "%BACKUP%" del /F /Q "%BACKUP%" >NUL 2>&1
-            start "" "%TARGET%"
-
-            :cleanup
-            del /F /Q "%~f0" >NUL 2>&1
-            """;
+        var script = BuildUpdateSwapScript(pid, currentExe, stagedExe, backupExe);
 
         try
         {
-            File.WriteAllText(scriptPath, script);
+            // Write UTF-8 without BOM + explicit CRLF (\r\n) so cmd.exe never
+            // corrupts line offsets after chcp 65001.
+            File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             var startInfo = new ProcessStartInfo
             {
                 FileName = "cmd.exe",
                 WorkingDirectory = Path.GetDirectoryName(currentExe)!,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                ArgumentList = { "/c", scriptPath },
+                // Outer+inner quotes follow cmd.exe /c quoting rules so paths
+                // containing spaces, '&', parentheses, or Unicode all execute safely.
+                Arguments = $"/d /c \"\"{scriptPath}\"\"",
             };
             using var proc = Process.Start(startInfo);
             if (proc is null)
