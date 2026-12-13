@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-13
+
+Security hardening, async MCP tools, SHA-256 checks, and reliability fixes.
+
 ### Added
 - **Testable `FallbackStateMachine`:** Extracted Fallback hot-standby failover/recovery logic (3x fail/recovery streak, instant switch on process exit, bounded 6-tick Quick Tunnel warm-up, generation invalidation) into `MCPilotUI.Core.Services.FallbackStateMachine`.
 - **Atomic settings read-modify-write & path helpers:** Added `SettingsService.Update(Action<AppSettings>)`, `CloudflareApiClient.SelectTunnelDnsRecordIdsFromJson(...)`, `CloudflareService.NormalizeDomain(...)`, `CloudflareService.ShouldCopyDefaultCertToPortable(...)`, `PortablePaths.IsInsideDataRoot(...)`, and `PortableToolsService.ParseReleaseBodySha256(...)`.

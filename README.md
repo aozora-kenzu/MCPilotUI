@@ -2,13 +2,13 @@
 
 <img src="src/MCPilotUI.App/Assets/app-icon.png" alt="MCPilotUI Logo" width="96" height="96" />
 
-<h1>MCPilotUI v1 (v1.1.0)</h1>
+<h1>MCPilotUI v1 (v1.1.1)</h1>
 
 <p><strong>100% Portable Windows Manager for Local MCP Server, Cloudflare Tunnel &amp; frp Tunnel</strong><br />
 Built with <strong>.NET 10</strong> + <strong>Avalonia UI 12</strong> &middot; Zero WebView2 Overhead &middot; Styled with Zed-Inspired Layout, GitHub Dark Palette &amp; Ioskeley Mono</p>
 
 <p>
-  <code>v1.1.0</code> &middot;
+  <code>v1.1.1</code> &middot;
   <code>Windows 10/11 x64</code> &middot;
   <code>.NET 10</code> &middot;
   <code>Avalonia UI 12.2</code> &middot;
@@ -114,7 +114,7 @@ Redesigned with a **Zed.dev-inspired Top Tab Bar**, strict **GitHub Dark** color
 
 ## Portable Setup & Directory Layout
 
-Download either standalone `MCPilotUI.exe` or `MCPilotUI-v1.1.0-win-x64-portable.zip` (verified with their matching `.sha256` files), extract to any writable folder (including USB/external drives), and launch `MCPilotUI.exe`.
+Download either standalone `MCPilotUI.exe` or `MCPilotUI-v1.1.1-win-x64-portable.zip` (verified with their matching `.sha256` files), extract to any writable folder (including USB/external drives), and launch `MCPilotUI.exe`.
 
 ```text
 MCPilotUI/
