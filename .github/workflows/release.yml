@@ -100,39 +100,21 @@ jobs:
           Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
           Remove-Item -LiteralPath $stageDir -Recurse -Force
 
-          $exeHash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText("$zipPath.sha256", "$zipHash  $zipName`n", $utf8NoBom)
-          [System.IO.File]::WriteAllText("dist/win-x64/SHA256SUMS.txt", "$exeHash  MCPilotUI.exe`n$zipHash  $zipName`n", $utf8NoBom)
-
-      - name: Prepare optional per-version changelog attachment
-        id: files
-        shell: pwsh
-        run: |
-          $version = '${{ steps.changelog.outputs.version }}'
-          $fileList = @(
-            'dist/win-x64/MCPilotUI.exe',
-            'dist/win-x64/MCPilotUI.exe.sha256',
-            'dist/win-x64/MCPilotUI-*-win-x64-portable.zip',
-            'dist/win-x64/MCPilotUI-*-win-x64-portable.zip.sha256',
-            'dist/win-x64/SHA256SUMS.txt'
-          )
-          $perVer = "CHANGELOG_v$version.md"
-          if (Test-Path -LiteralPath $perVer) {
-            $fileList += $perVer
-          }
-          "release_files<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          ($fileList -join "`n") | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: MCPilotUI ${{ github.ref_name }} — ${{ steps.changelog.outputs.headline }}
+          name: MCPilotUI - ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md
           generate_release_notes: false
           draft: false
           prerelease: false
-          files: ${{ steps.files.outputs.release_files }}
+          files: |
+            dist/win-x64/MCPilotUI.exe
+            dist/win-x64/MCPilotUI.exe.sha256
+            dist/win-x64/MCPilotUI-${{ github.ref_name }}-win-x64-portable.zip
+            dist/win-x64/MCPilotUI-${{ github.ref_name }}-win-x64-portable.zip.sha256
           fail_on_unmatched_files: true

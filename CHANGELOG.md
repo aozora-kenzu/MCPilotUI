@@ -11,6 +11,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **README UI Screenshot Gallery:** Captured 6 sanitized `1320×840` screenshots (`control.png`, `setup.png`, `tools.png`, `settings.png`, `settings-env.png`, `about.png`) and embedded hero + 2-column gallery in `README.md`.
 - **Expanded xUnit Regression Suite:** Increased offline verification suite from 34 to 50 tests (including Node.js runtime security tests for Zip Slip, `$`-pattern editing, async non-blocking spawn, streaming caps, and `FallbackStateMachine`), isolated with `[Collection("PortablePaths")]`.
 
+### Changed
+- **Release workflow aligned to portable app standard:** Updated `.github/workflows/release.yml` to use the `MCPilotUI - vX.Y.Z` release title format and attach exactly the 4 standard assets (`MCPilotUI.exe`, `MCPilotUI.exe.sha256`, `MCPilotUI-vX.Y.Z-win-x64-portable.zip`, and `MCPilotUI-vX.Y.Z-win-x64-portable.zip.sha256`), removing `SHA256SUMS.txt` and per-version `CHANGELOG_vX.Y.Z.md` attachments.
+
 ### Security
 - **Cloudflare DNS cleanup narrowed to tunnel `CNAME` only:** `CloudflareApiClient.DeleteDnsRecordsAsync` now queries `type=CNAME` and deletes only records pointing to `{tunnelId}.cfargotunnel.com` (or `*.cfargotunnel.com`), leaving `TXT`/`MX`/`A`/`AAAA` and non-tunnel records untouched.
 - **Zip Slip & Zip Bomb protection in `unzip_file`:** Replaced PowerShell `Expand-Archive` with strict `System.IO.Compression.ZipFile` entry validation (blocks rooted/traversal paths before extracting, enforces max 10,000 entries and 500 MB declared & actual decompressed bytes).

@@ -114,7 +114,7 @@ Redesigned with a **Zed.dev-inspired Top Tab Bar**, strict **GitHub Dark** color
 
 ## Portable Setup & Directory Layout
 
-Download either standalone `MCPilotUI.exe` or `MCPilotUI-v1.1.0-win-x64-portable.zip` (verified with `.sha256` / `SHA256SUMS.txt`), extract to any writable folder (including USB/external drives), and launch `MCPilotUI.exe`.
+Download either standalone `MCPilotUI.exe` or `MCPilotUI-v1.1.0-win-x64-portable.zip` (verified with their matching `.sha256` files), extract to any writable folder (including USB/external drives), and launch `MCPilotUI.exe`.
 
 ```text
 MCPilotUI/
