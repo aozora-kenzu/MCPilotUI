@@ -58,6 +58,8 @@ public sealed class ManagedProcess : IDisposable
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
         };
         return StartCore(startInfo, onLine, environment);
@@ -79,6 +81,8 @@ public sealed class ManagedProcess : IDisposable
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
         };
         foreach (var arg in arguments)
@@ -100,7 +104,39 @@ public sealed class ManagedProcess : IDisposable
         // buat proses, Start(), assignment, dan BeginOutputReadLine —
         // dilakukan di bawah satu lock.
         Process process;
+        Process? staleExited = null;
         bool alreadyExited;
+        var outEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        static void ScheduleNaturalExitDispose(Process exitedProcess, Task outDone, Task errDone)
+        {
+            // Tunggu sebentar agar baris terakhir stdout/stderr sempat terkuras
+            // sebelum OS handle dilepas (menghindari handle leak maupun log terpotong).
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.WhenAny(Task.WhenAll(outDone, errDone), Task.Delay(500));
+                }
+                catch
+                {
+                    // Abaikan error menunggu EOF.
+                }
+                finally
+                {
+                    try
+                    {
+                        exitedProcess.Dispose();
+                    }
+                    catch
+                    {
+                        // Abaikan jika sudah di-dispose.
+                    }
+                }
+            });
+        }
+
         lock (_gate)
         {
             if (_disposed)
@@ -108,9 +144,25 @@ public sealed class ManagedProcess : IDisposable
                 return false;
             }
 
-            if (_process is { HasExited: false })
+            if (_process is not null)
             {
-                return true;
+                bool stillRunning;
+                try
+                {
+                    stillRunning = !_process.HasExited;
+                }
+                catch (ObjectDisposedException)
+                {
+                    stillRunning = false;
+                }
+
+                if (stillRunning)
+                {
+                    return true;
+                }
+
+                staleExited = _process;
+                _process = null;
             }
 
             if (environment is not null)
@@ -124,17 +176,23 @@ public sealed class ManagedProcess : IDisposable
             process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             process.OutputDataReceived += (_, e) =>
             {
-                if (e.Data is not null)
+                if (e.Data is null)
                 {
-                    onLine("out", e.Data);
+                    outEof.TrySetResult();
+                    return;
                 }
+
+                onLine("out", e.Data);
             };
             process.ErrorDataReceived += (_, e) =>
             {
-                if (e.Data is not null)
+                if (e.Data is null)
                 {
-                    onLine("err", e.Data);
+                    errEof.TrySetResult();
+                    return;
                 }
+
+                onLine("err", e.Data);
             };
             process.Exited += (_, _) =>
             {
@@ -151,6 +209,7 @@ public sealed class ManagedProcess : IDisposable
                     handler = Exited;
                 }
 
+                ScheduleNaturalExitDispose(process, outEof.Task, errEof.Task);
                 handler?.Invoke(startInfo.FileName);
             };
 
@@ -185,6 +244,18 @@ public sealed class ManagedProcess : IDisposable
             process.BeginErrorReadLine();
         }
 
+        if (staleExited is not null)
+        {
+            try
+            {
+                staleExited.Dispose();
+            }
+            catch
+            {
+                // Best-effort cleanup of stale exited handle.
+            }
+        }
+
         if (alreadyExited)
         {
             // Tentukan di dalam _gate apakah invoke masih berlaku: bila
@@ -205,6 +276,7 @@ public sealed class ManagedProcess : IDisposable
 
             if (shouldInvoke)
             {
+                ScheduleNaturalExitDispose(process, outEof.Task, errEof.Task);
                 handler?.Invoke(startInfo.FileName);
             }
         }
@@ -382,6 +454,8 @@ public static class ProcessRunner
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
                 CreateNoWindow = true,
                 ArgumentList = { "--version" },
             };
@@ -397,6 +471,11 @@ public static class ProcessRunner
             var errTask = process.StandardError.ReadToEndAsync(cts.Token);
             await process.WaitForExitAsync(cts.Token);
             await Task.WhenAll(outTask, errTask);
+
+            if (process.ExitCode != 0)
+            {
+                return null;
+            }
 
             var text = string.IsNullOrWhiteSpace(outTask.Result) ? errTask.Result : outTask.Result;
             return text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
@@ -432,7 +511,8 @@ public static class ProcessRunner
         string workingDirectory,
         Action<string>? onLine = null,
         int timeoutSeconds = 300,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null,
+        CancellationToken ct = default)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -442,9 +522,11 @@ public static class ProcessRunner
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
         };
-        return await RunCommandCoreAsync(startInfo, workingDirectory, onLine, timeoutSeconds, environment);
+        return await RunCommandCoreAsync(startInfo, workingDirectory, onLine, timeoutSeconds, environment, ct);
     }
 
     /// <summary>RunCommandAsync with an argument list (no hand-built Arguments
@@ -455,7 +537,8 @@ public static class ProcessRunner
         string workingDirectory,
         Action<string>? onLine = null,
         int timeoutSeconds = 300,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null,
+        CancellationToken ct = default)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -464,6 +547,8 @@ public static class ProcessRunner
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
         };
         foreach (var arg in arguments)
@@ -471,7 +556,7 @@ public static class ProcessRunner
             startInfo.ArgumentList.Add(arg);
         }
 
-        return await RunCommandCoreAsync(startInfo, workingDirectory, onLine, timeoutSeconds, environment);
+        return await RunCommandCoreAsync(startInfo, workingDirectory, onLine, timeoutSeconds, environment, ct);
     }
 
     private static async Task<(int ExitCode, string Output)> RunCommandCoreAsync(
@@ -479,14 +564,18 @@ public static class ProcessRunner
         string workingDirectory,
         Action<string>? onLine = null,
         int timeoutSeconds = 300,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null,
+        CancellationToken ct = default)
     {
         var output = new StringBuilder();
         var outputLock = new object();
+        var stdoutEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stderrEof = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Process? process = null;
 
         try
         {
+            ct.ThrowIfCancellationRequested();
             if (!string.IsNullOrWhiteSpace(workingDirectory))
             {
                 Directory.CreateDirectory(workingDirectory);
@@ -503,27 +592,33 @@ public static class ProcessRunner
             process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
             process.OutputDataReceived += (_, e) =>
             {
-                if (e.Data is not null)
+                if (e.Data is null)
                 {
-                    lock (outputLock)
-                    {
-                        output.AppendLine(e.Data);
-                    }
-
-                    onLine?.Invoke(e.Data);
+                    stdoutEof.TrySetResult();
+                    return;
                 }
+
+                lock (outputLock)
+                {
+                    output.AppendLine(e.Data);
+                }
+
+                onLine?.Invoke(e.Data);
             };
             process.ErrorDataReceived += (_, e) =>
             {
-                if (e.Data is not null)
+                if (e.Data is null)
                 {
-                    lock (outputLock)
-                    {
-                        output.AppendLine(e.Data);
-                    }
-
-                    onLine?.Invoke(e.Data);
+                    stderrEof.TrySetResult();
+                    return;
                 }
+
+                lock (outputLock)
+                {
+                    output.AppendLine(e.Data);
+                }
+
+                onLine?.Invoke(e.Data);
             };
 
             if (!process.Start())
@@ -534,8 +629,24 @@ public static class ProcessRunner
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
             await process.WaitForExitAsync(cts.Token);
+
+            // WaitForExitAsync selesai saat proses OS keluar, tetapi event
+            // OutputDataReceived/ErrorDataReceived masih bisa menguras buffer
+            // pipe di thread pool. Tunggu EOF keduanya (maks 2 detik agar
+            // tidak menggantung bila cucu proses mewarisi pipe handle).
+            using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            drainCts.CancelAfter(TimeSpan.FromSeconds(2));
+            try
+            {
+                await Task.WhenAll(stdoutEof.Task, stderrEof.Task).WaitAsync(drainCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Best-effort drain.
+            }
 
             lock (outputLock)
             {
@@ -553,7 +664,12 @@ public static class ProcessRunner
             }
             catch
             {
-                // Abaikan error saat menghentikan proses timeout.
+                // Abaikan error saat menghentikan proses timeout/dibatalkan.
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                throw;
             }
 
             return (-1, $"Timed out after {timeoutSeconds}s: {startInfo.FileName}");

@@ -248,15 +248,76 @@ public static class CloudflareApiClient
         }
     }
 
-    /// <summary>Menghapus semua DNS record pada zona yang namanya persis sama dengan domain.</summary>
+    /// <summary>
+    /// Memilih ID DNS record milik Cloudflare Tunnel dari respons JSON `GET /dns_records`.
+    /// Hanya record bertipe CNAME pada domain target yang mengarah ke `{tunnelId}.cfargotunnel.com`
+    /// (atau `*.cfargotunnel.com` bila tunnelId tidak tersedia) yang dipilih — record non-tunnel
+    /// seperti TXT/MX/A/AAAA tidak pernah disentuh.
+    /// </summary>
+    public static List<string> SelectTunnelDnsRecordIdsFromJson(string json, string domain, string? tunnelId = null)
+    {
+        var recordIds = new List<string>();
+        var cleanDomain = domain.Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(cleanDomain))
+        {
+            return recordIds;
+        }
+
+        var cleanTunnelId = string.IsNullOrWhiteSpace(tunnelId) ? null : tunnelId.Trim();
+        var expectedTarget = cleanTunnelId is not null ? cleanTunnelId + ".cfargotunnel.com" : null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("result", out var result) ||
+                result.ValueKind != JsonValueKind.Array)
+            {
+                return recordIds;
+            }
+
+            foreach (var record in result.EnumerateArray())
+            {
+                var name = record.TryGetProperty("name", out var n) ? n.GetString()?.Trim().TrimEnd('.') : null;
+                var type = record.TryGetProperty("type", out var t) ? t.GetString()?.Trim() : null;
+                var content = record.TryGetProperty("content", out var c) ? c.GetString()?.Trim().TrimEnd('.') : null;
+                var id = record.TryGetProperty("id", out var i) ? i.GetString() : null;
+
+                if (string.IsNullOrWhiteSpace(id) ||
+                    !string.Equals(name, cleanDomain, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(type, "CNAME", StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(content))
+                {
+                    continue;
+                }
+
+                var isTunnelTarget = expectedTarget is not null
+                    ? content.Equals(expectedTarget, StringComparison.OrdinalIgnoreCase)
+                    : content.EndsWith(".cfargotunnel.com", StringComparison.OrdinalIgnoreCase);
+
+                if (isTunnelTarget)
+                {
+                    recordIds.Add(id);
+                }
+            }
+        }
+        catch
+        {
+            // Abaikan JSON tidak valid.
+        }
+
+        return recordIds;
+    }
+
+    /// <summary>Menghapus DNS record CNAME milik Cloudflare Tunnel pada domain target (record non-tunnel tidak disentuh).</summary>
     public static async Task<(bool Ok, string Detail, int DeletedCount)> DeleteDnsRecordsAsync(
         string token,
         string zoneId,
-        string domain)
+        string domain,
+        string? tunnelId = null)
     {
         try
         {
-            var listPath = $"/zones/{Uri.EscapeDataString(zoneId)}/dns_records?name={Uri.EscapeDataString(domain)}&per_page=100";
+            var listPath = $"/zones/{Uri.EscapeDataString(zoneId)}/dns_records?type=CNAME&name={Uri.EscapeDataString(domain)}&per_page=100";
             using var listResponse = await Http.SendAsync(BuildRequest(HttpMethod.Get, listPath, token));
             var listBody = await listResponse.Content.ReadAsStringAsync();
             var (listOk, listMessage) = ParseApiResult(listBody);
@@ -265,28 +326,10 @@ public static class CloudflareApiClient
                 return (false, $"Could not list DNS records for {domain}: {listMessage}", 0);
             }
 
-            var recordIds = new List<string>();
-            using (var doc = JsonDocument.Parse(listBody))
-            {
-                if (doc.RootElement.TryGetProperty("result", out var result) &&
-                    result.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var record in result.EnumerateArray())
-                    {
-                        var name = record.TryGetProperty("name", out var n) ? n.GetString() : null;
-                        var id = record.TryGetProperty("id", out var i) ? i.GetString() : null;
-                        if (string.Equals(name, domain, StringComparison.OrdinalIgnoreCase) &&
-                            !string.IsNullOrWhiteSpace(id))
-                        {
-                            recordIds.Add(id!);
-                        }
-                    }
-                }
-            }
-
+            var recordIds = SelectTunnelDnsRecordIdsFromJson(listBody, domain, tunnelId);
             if (recordIds.Count == 0)
             {
-                return (true, $"No DNS record found for {domain} in Cloudflare (already deleted).", 0);
+                return (true, $"No Cloudflare Tunnel CNAME record found for {domain} (non-tunnel records untouched).", 0);
             }
 
             var deleted = 0;
@@ -298,13 +341,13 @@ public static class CloudflareApiClient
                 var (ok, message) = ParseApiResult(deleteBody);
                 if (!ok)
                 {
-                    return (false, $"Deleted {deleted} DNS record(s) for {domain}, then failed: {message}", deleted);
+                    return (false, $"Deleted {deleted} tunnel CNAME record(s) for {domain}, then failed: {message}", deleted);
                 }
 
                 deleted++;
             }
 
-            return (true, $"Deleted {deleted} DNS record(s) for {domain} in Cloudflare.", deleted);
+            return (true, $"Deleted {deleted} Cloudflare Tunnel CNAME record(s) for {domain}.", deleted);
         }
         catch (Exception ex)
         {

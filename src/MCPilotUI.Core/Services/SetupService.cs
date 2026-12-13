@@ -11,20 +11,31 @@ public sealed class SetupService
     /// <summary>Clone repo MCP dengan Git portable lalu otomatis memasang patch 15-tool.</summary>
     public async Task<(bool Ok, string Detail)> CloneRepoAsync(string repoPath, Action<string> log)
     {
+        var cleanRepoPath = Path.TrimEndingDirectorySeparator((repoPath ?? string.Empty).Trim());
+        if (string.IsNullOrWhiteSpace(cleanRepoPath))
+        {
+            return (false, "Repo folder path cannot be empty.");
+        }
+
         var git = PortablePaths.ResolveGitExe();
-        if (Directory.Exists(Path.Combine(repoPath, ".git")))
+        if (Directory.Exists(Path.Combine(cleanRepoPath, ".git")))
         {
-            var (patchOk, patchDetail) = await ToolPatchService.ApplyDefaultPatchAsync(repoPath, log);
-            return (patchOk, $"Repo already cloned at {repoPath}. {patchDetail}");
+            var (patchOk, patchDetail) = await ToolPatchService.ApplyDefaultPatchAsync(cleanRepoPath, log);
+            return (patchOk, $"Repo already cloned at {cleanRepoPath}. {patchDetail}");
         }
 
-        if (Directory.Exists(repoPath) && Directory.EnumerateFileSystemEntries(repoPath).Any())
+        if (Directory.Exists(cleanRepoPath) && Directory.EnumerateFileSystemEntries(cleanRepoPath).Any())
         {
-            return (false, $"Folder {repoPath} already exists and is not empty. Choose an empty folder or an existing MCP repo.");
+            return (false, $"Folder {cleanRepoPath} already exists and is not empty. Choose an empty folder or an existing MCP repo.");
         }
 
-        var parent = Path.GetDirectoryName(repoPath) ?? PortablePaths.DataRoot;
-        var folder = Path.GetFileName(repoPath);
+        var parent = Path.GetDirectoryName(cleanRepoPath) ?? PortablePaths.DataRoot;
+        var folder = Path.GetFileName(cleanRepoPath);
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            return (false, $"Invalid repo folder path: {repoPath}. Choose a subfolder path (not a drive root).");
+        }
+
         Directory.CreateDirectory(parent);
 
         log("Cloning MCP server repository (this can take a minute)...");
@@ -40,13 +51,13 @@ public sealed class SetupService
             return (false, $"git clone failed (exit {exit}). {output.Trim()}");
         }
 
-        if (!File.Exists(Path.Combine(repoPath, "src", "server.mjs")))
+        if (!File.Exists(Path.Combine(cleanRepoPath, "src", "server.mjs")))
         {
-            return (false, $"Clone completed but src/server.mjs was not found in {repoPath}.");
+            return (false, $"Clone completed but src/server.mjs was not found in {cleanRepoPath}.");
         }
 
-        var (freshOk, freshDetail) = await ToolPatchService.ApplyDefaultPatchAsync(repoPath, log);
-        return (freshOk, $"Repo cloned to {repoPath}. {freshDetail}");
+        var (freshOk, freshDetail) = await ToolPatchService.ApplyDefaultPatchAsync(cleanRepoPath, log);
+        return (freshOk, $"Repo cloned to {cleanRepoPath}. {freshDetail}");
     }
 
     /// <summary>Menulis ALLOWED_ROOTS, PUBLIC_BASE_URL, PORT, dan HOST=127.0.0.1 ke file .env repo.</summary>
@@ -156,13 +167,22 @@ public sealed class SetupService
                 "Delete duplicate tunnels and old DNS record in Cloudflare Zero Trust, then retry.");
         }
 
-        var creds = CloudflareService.FindCredentialsFile(tunnelId)
-            ?? CloudflareService.FindNewestCredentialsFile(startedAt)
-            ?? CloudflareService.FindCredentialsFile();
+        var expectedCredsName = tunnelId + ".json";
+        var creds = CloudflareService.FindCredentialsFileById(tunnelId);
+        if (creds is null)
+        {
+            var newest = CloudflareService.FindNewestCredentialsFile(startedAt);
+            if (newest is not null &&
+                string.Equals(Path.GetFileName(newest), expectedCredsName, StringComparison.OrdinalIgnoreCase))
+            {
+                creds = newest;
+            }
+        }
+
         if (creds is null)
         {
             return (false,
-                $"Tunnel '{tunnelName}' was {(reused ? "reused" : "created")}, but credentials file ({tunnelId}.json) was not found. " +
+                $"Tunnel '{tunnelName}' was {(reused ? "reused" : "created")}, but credentials file ({expectedCredsName}) was not found. " +
                 "Delete the tunnel in Cloudflare Zero Trust and create it again, or place the JSON file into data\\cloudflared.");
         }
 

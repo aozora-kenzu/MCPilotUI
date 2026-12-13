@@ -53,7 +53,7 @@ async function toolEditFile(args) {
   const occurrences = raw.split(oldText).length - 1;
   if (occurrences === 0) throw new Error('old_text not found in ' + filePath);
   if (occurrences > 1) throw new Error('old_text matches ' + occurrences + ' times in ' + filePath + ' - be more specific');
-  fs.writeFileSync(filePath, raw.replace(oldText, newText), 'utf8');
+  fs.writeFileSync(filePath, raw.replace(oldText, () => newText), 'utf8');
   return okJson({ edited: filePath });
 }
 
@@ -67,7 +67,11 @@ async function toolDeleteFile(args) {
 
 async function toolDeleteDirectory(args) {
   const dirPath = resolveSafePath(args.path);
-  if (config.allowedRoots.some((r) => path.resolve(r) === path.resolve(dirPath))) {
+  const normPath = (p) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  if (config.allowedRoots.some((r) => normPath(r) === normPath(dirPath))) {
     throw new Error('Refusing to delete an allowed root itself: ' + dirPath);
   }
   const stat = fs.statSync(dirPath);
@@ -173,7 +177,7 @@ if (!toolsAnchorRe.test(toolsSrc)) {
   }));
   process.exit(0);
 }
-let patchedTools = toolsSrc.replace(toolsAnchorRe, '$1' + handlersEol + 'export const TOOLS = [');
+let patchedTools = toolsSrc.replace(toolsAnchorRe, (_, nl) => nl + handlersEol + 'export const TOOLS = [');
 
 const entriesAnchorRe = /^  \{\r?\n    name: 'list_antigravity_sessions',/m;
 if (entriesAnchorRe.test(patchedTools)) {

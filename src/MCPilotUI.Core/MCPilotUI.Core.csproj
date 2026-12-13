@@ -13,7 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Skrip patch MCP 15-tool dan 6 optional tools di-embed langsung ke assembly -->
+    <!-- Skrip patch MCP 15-tool dan 22 optional tools di-embed langsung ke assembly -->
     <EmbeddedResource Include="tools\apply-15-tool-patch.mjs" />
     <EmbeddedResource Include="tools\apply-optional-tools-patch.mjs" />
   </ItemGroup>

@@ -1,11 +1,17 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using MCPilotUI.Core.Models;
 using MCPilotUI.Core.Services;
 
 namespace MCPilotUI.Core.Tests;
 
+[CollectionDefinition("PortablePaths", DisableParallelization = true)]
+public sealed class PortablePathsCollection;
+
+[Collection("PortablePaths")]
 public sealed class CoreServicesTests : IDisposable
 {
     private readonly string _tempRoot;
@@ -403,11 +409,12 @@ public sealed class CoreServicesTests : IDisposable
     }
 
     [Fact]
-    public void FrpService_ResolvePublicUrlDerivesFromSubdomainWhenEmpty()
+    public void FrpService_ResolvePublicUrlReturnsEmptyWhenUnsetAndTrimsConfiguredUrl()
     {
-        Assert.Equal("https://dev.example.com", FrpService.ResolvePublicUrl("", "dev"));
-        Assert.Equal("https://dev.example.com", FrpService.ResolvePublicUrl(null, "dev"));
-        Assert.Equal("https://custom.example.test", FrpService.ResolvePublicUrl("https://custom.example.test", "dev"));
+        Assert.Equal(string.Empty, FrpService.ResolvePublicUrl("", "dev"));
+        Assert.Equal(string.Empty, FrpService.ResolvePublicUrl(null, "dev"));
+        Assert.Equal(string.Empty, FrpService.ResolvePublicUrl("   ", "dev"));
+        Assert.Equal("https://custom.example.test", FrpService.ResolvePublicUrl("  https://custom.example.test  ", "dev"));
     }
 
     [Fact]
@@ -418,7 +425,7 @@ public sealed class CoreServicesTests : IDisposable
 
         Assert.False(FrpService.ValidateConfig("10.0.0.1", 7000, token, "mcp", "not-a-url").Valid);
         Assert.False(FrpService.ValidateConfig("10.0.0.1", 7000, token, "mcp", "ftp://example.test").Valid);
-        Assert.True(FrpService.ValidateConfig("10.0.0.1", 7000, token, "mcp", "https://mcp.example.com").Valid);
+        Assert.True(FrpService.ValidateConfig("10.0.0.1", 7000, token, "mcp", "https://mcp.example.test").Valid);
     }
 
     [Fact]
@@ -734,6 +741,827 @@ public sealed class CoreServicesTests : IDisposable
             // Server masih diam sampai 10 detik: jangan tunggu penuh.
             _ = await Task.WhenAny(serve, Task.Delay(TimeSpan.FromSeconds(1)));
         }
+    }
+
+    [Fact]
+    public void CloudflareApiClient_SelectTunnelDnsRecordIds_OnlyMatchesTunnelCname()
+    {
+        var tunnelId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        var otherTunnelId = "11111111-2222-3333-4444-555555555555";
+        var domain = string.Concat("mcp", ".", "example", ".", "test");
+        var json = $$"""
+        {
+          "success": true,
+          "result": [
+            {"id":"rec-target","name":"{{domain}}","type":"CNAME","content":"{{tunnelId}}.cfargotunnel.com"},
+            {"id":"rec-other-tunnel","name":"{{domain}}","type":"CNAME","content":"{{otherTunnelId}}.cfargotunnel.com"},
+            {"id":"rec-external-cname","name":"{{domain}}","type":"CNAME","content":"alias.other.test"},
+            {"id":"rec-txt","name":"{{domain}}","type":"TXT","content":"v=spf1 ~all"},
+            {"id":"rec-mx","name":"{{domain}}","type":"MX","content":"mail.example.test"},
+            {"id":"rec-a","name":"{{domain}}","type":"A","content":"203.0.113.10"}
+          ]
+        }
+        """;
+
+        // Dengan tunnelId spesifik: hanya CNAME milik tunnel tersebut yang dipilih.
+        var exactIds = CloudflareApiClient.SelectTunnelDnsRecordIdsFromJson(json, domain, tunnelId);
+        Assert.Equal(["rec-target"], exactIds);
+
+        // Tanpa tunnelId: hanya CNAME menuju *.cfargotunnel.com yang dipilih; TXT/MX/A/CNAME lain tidak tersentuh.
+        var anyTunnelIds = CloudflareApiClient.SelectTunnelDnsRecordIdsFromJson(json, domain, tunnelId: null);
+        Assert.Equal(["rec-target", "rec-other-tunnel"], anyTunnelIds);
+    }
+
+    [Fact]
+    public async Task SettingsService_Update_PreservesUnmodifiedFieldsAcrossConcurrentWriters()
+    {
+        SettingsService.Save(new AppSettings
+        {
+            RepoPath = string.Empty,
+            WindowWidth = 1280,
+            WindowHeight = 800,
+            ShowLogDrawer = false,
+            TunnelMode = "Fallback",
+            OptionalTools = ["git_log"],
+        });
+
+        // Update satu field harus mempertahankan field lain dan tetap menyimpan RepoPath="" (portable).
+        var afterTools = SettingsService.Update(s => s.OptionalTools = ["git_log", "file_info"]);
+        Assert.Equal(1280, afterTools.WindowWidth);
+        Assert.Equal(800, afterTools.WindowHeight);
+        Assert.False(afterTools.ShowLogDrawer);
+        Assert.Equal("Fallback", afterTools.TunnelMode);
+        Assert.Equal(2, afterTools.OptionalTools.Count);
+
+        var rawJson = File.ReadAllText(PortablePaths.SettingsPath);
+        using (var doc = JsonDocument.Parse(rawJson))
+        {
+            Assert.Equal(string.Empty, doc.RootElement.GetProperty("RepoPath").GetString());
+        }
+
+        // Update paralel pada field berbeda tidak boleh saling menimpa.
+        await Task.WhenAll(
+            Task.Run(() => SettingsService.Update(s => s.WindowWidth = 1440)),
+            Task.Run(() => SettingsService.Update(s => s.ShowLogDrawer = true)),
+            Task.Run(() => SettingsService.Update(s => s.TunnelMode = "Both")),
+            Task.Run(() => SettingsService.Update(s => s.OptionalTools = ["git_log", "file_info", "fetch_url"])));
+
+        var final = SettingsService.Load();
+        Assert.Equal(1440, final.WindowWidth);
+        Assert.True(final.ShowLogDrawer);
+        Assert.Equal("Both", final.TunnelMode);
+        Assert.Equal(3, final.OptionalTools.Count);
+    }
+
+    [Fact]
+    public void SettingsService_Load_BacksUpCorruptSettingsFile()
+    {
+        PortablePaths.EnsureDataRoot();
+        File.WriteAllText(PortablePaths.SettingsPath, "{corrupt json");
+
+        var loaded = SettingsService.Load();
+        Assert.Equal(8787, loaded.McpPort);
+
+        var backupPath = PortablePaths.SettingsPath + ".corrupt.bak";
+        Assert.True(File.Exists(backupPath));
+        Assert.Equal("{corrupt json", File.ReadAllText(backupPath));
+    }
+
+    [Fact]
+    public void EnvFile_Set_StripsNewlinesToPreventInjection()
+    {
+        var envPath = Path.Combine(_tempRoot, ".env");
+        EnvFile.Set(envPath, "PUBLIC_BASE_URL", "https://safe.test\r\nINJECTED=evil");
+
+        Assert.Equal(string.Empty, EnvFile.Get(envPath, "INJECTED", string.Empty));
+        Assert.Equal("https://safe.testINJECTED=evil", EnvFile.Get(envPath, "PUBLIC_BASE_URL", string.Empty));
+        Assert.Single(File.ReadAllLines(envPath));
+    }
+
+    [Fact]
+    public async Task ToolPatchService_DefaultPatch_EditFilePreservesDollarPatternsAndBlocksCaseInsensitiveRootDelete()
+    {
+        var repo = Path.Combine(_tempRoot, "mock-default-repo");
+        var allowedRoot = Path.Combine(_tempRoot, "AllowedRoot");
+        Directory.CreateDirectory(Path.Combine(repo, "src"));
+        Directory.CreateDirectory(allowedRoot);
+
+        File.WriteAllText(
+            Path.Combine(repo, "src", "tools.mjs"),
+            """
+            import fs from 'node:fs';
+            import path from 'node:path';
+
+            const config = { allowedRoots: [process.env.TEST_ALLOWED_ROOT] };
+            function resolveSafePath(p) { return path.resolve(p); }
+            function okJson(obj) { return { content: [{ type: 'text', text: JSON.stringify(obj) }] }; }
+            async function toolListSessions() { return okJson([]); }
+
+            export const TOOLS = [
+              {
+                name: 'list_antigravity_sessions',
+                description: 'List sessions',
+                inputSchema: { type: 'object', properties: {} },
+                handler: toolListSessions,
+              },
+            ];
+
+            export const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+            """);
+
+        var (okPatch, patchDetail) = await ToolPatchService.ApplyDefaultPatchAsync(repo);
+        Assert.True(okPatch, patchDetail);
+
+        var targetFile = Path.Combine(allowedRoot, "sample.txt");
+        File.WriteAllText(targetFile, "before PLACEHOLDER after");
+
+        var runnerPath = Path.Combine(repo, "run-default-check.mjs");
+        File.WriteAllText(
+            runnerPath,
+            """
+            import fs from 'node:fs';
+            import { TOOL_MAP } from './src/tools.mjs';
+
+            const sampleFile = process.env.TEST_SAMPLE_FILE;
+            const rootLower = process.env.TEST_ALLOWED_ROOT_LOWER;
+
+            const expectedReplacement = "const x = '$& $$ $` $\\' $env:PATH';";
+            await TOOL_MAP.get('edit_file').handler({
+              path: sampleFile,
+              old_text: 'PLACEHOLDER',
+              new_text: expectedReplacement,
+            });
+            const edited = fs.readFileSync(sampleFile, 'utf8');
+            if (edited !== 'before ' + expectedReplacement + ' after') {
+              throw new Error('edit_file corrupted $-patterns: ' + edited);
+            }
+
+            let refused = false;
+            try {
+              await TOOL_MAP.get('delete_directory').handler({ path: rootLower });
+            } catch (err) {
+              refused = String(err.message).includes('Refusing to delete an allowed root itself');
+            }
+            if (!refused) {
+              throw new Error('delete_directory failed to block case-insensitive allowed root deletion');
+            }
+            console.log('DEFAULT_OK');
+            """);
+
+        var (exit, output) = await ProcessRunner.RunCommandAsync(
+            PortablePaths.ResolveNodeExe(),
+            [runnerPath],
+            repo,
+            timeoutSeconds: 30,
+            environment: new Dictionary<string, string>
+            {
+                ["TEST_ALLOWED_ROOT"] = allowedRoot,
+                ["TEST_ALLOWED_ROOT_LOWER"] = allowedRoot.ToLowerInvariant(),
+                ["TEST_SAMPLE_FILE"] = targetFile,
+            });
+
+        Assert.True(exit == 0 && output.Contains("DEFAULT_OK", StringComparison.Ordinal), $"Exit={exit}, Output={output}");
+        Assert.True(Directory.Exists(allowedRoot));
+    }
+
+    [Fact]
+    public async Task ToolPatchService_OptionalTools_BlocksZipSlipRootOverwriteAndCapsStreams()
+    {
+        var repo = Path.Combine(_tempRoot, "mock-opt-runtime-repo");
+        var allowedRoot = Path.Combine(_tempRoot, "OptAllowedRoot");
+        Directory.CreateDirectory(Path.Combine(repo, "src"));
+        Directory.CreateDirectory(allowedRoot);
+
+        File.WriteAllText(
+            Path.Combine(repo, "src", "tools.mjs"),
+            """
+            import fs from 'node:fs';
+            import path from 'node:path';
+
+            const config = { allowedRoots: [process.env.TEST_ALLOWED_ROOT] };
+            function resolveSafePath(p) { return path.resolve(p); }
+            function okJson(obj) { return { content: [{ type: 'text', text: JSON.stringify(obj) }] }; }
+            async function toolListSessions() { return okJson([]); }
+
+            export const TOOLS = [
+              {
+                name: 'list_antigravity_sessions',
+                description: 'List sessions',
+                inputSchema: { type: 'object', properties: {} },
+                handler: toolListSessions,
+              },
+            ];
+
+            export const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+            """);
+
+        var selectedTools = new[] { "unzip_file", "move_file", "copy_file", "download_file", "http_request", "sqlite_query" };
+        var (okApply, detailApply) = await ToolPatchService.ApplyOptionalToolsPatchAsync(repo, selectedTools);
+        Assert.True(okApply, detailApply);
+
+        // Buat arsip zip valid dan arsip Zip Slip (../escaped.txt)
+        var goodZip = Path.Combine(allowedRoot, "good.zip");
+        using (var z = ZipFile.Open(goodZip, ZipArchiveMode.Create))
+        {
+            var e = z.CreateEntry("sub/hello.txt");
+            using var w = new StreamWriter(e.Open());
+            w.Write("hello-safe");
+        }
+
+        var slipZip = Path.Combine(allowedRoot, "slip.zip");
+        using (var z = ZipFile.Open(slipZip, ZipArchiveMode.Create))
+        {
+            var e = z.CreateEntry("../escaped.txt");
+            using var w = new StreamWriter(e.Open());
+            w.Write("should-never-be-written");
+        }
+
+        var extractDir = Path.Combine(allowedRoot, "extract-here");
+        var escapedPath = Path.Combine(allowedRoot, "escaped.txt");
+
+        // HTTP server lokal untuk uji streaming limit download_file & http_request
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource();
+        var serveTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient? client = null;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(serverCts.Token);
+                }
+                catch
+                {
+                    break;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var c = client;
+                        await using var s = c.GetStream();
+                        var buf = new byte[4096];
+                        var read = await s.ReadAsync(buf);
+                        var req = Encoding.ASCII.GetString(buf, 0, read);
+                        if (req.StartsWith("GET /oversized", StringComparison.Ordinal))
+                        {
+                            var hdr = Encoding.ASCII.GetBytes(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 60000000\r\nConnection: close\r\n\r\n");
+                            await s.WriteAsync(hdr);
+                        }
+                        else if (req.StartsWith("GET /huge-text", StringComparison.Ordinal))
+                        {
+                            var body = new byte[350 * 1024];
+                            Array.Fill(body, (byte)'A');
+                            var hdr = Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                            await s.WriteAsync(hdr);
+                            await s.WriteAsync(body);
+                        }
+                    }
+                    catch
+                    {
+                        // Klien menutup koneksi lebih awal saat limit terlampaui — diharapkan.
+                    }
+                });
+            }
+        });
+
+        var runnerPath = Path.Combine(repo, "run-opt-check.mjs");
+        File.WriteAllText(
+            runnerPath,
+            """
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { DatabaseSync } from 'node:sqlite';
+            import { TOOL_MAP } from './src/tools.mjs';
+
+            const root = process.env.TEST_ALLOWED_ROOT;
+            const rootLower = process.env.TEST_ALLOWED_ROOT_LOWER;
+            const goodZip = process.env.TEST_GOOD_ZIP;
+            const slipZip = process.env.TEST_SLIP_ZIP;
+            const extractDir = process.env.TEST_EXTRACT_DIR;
+            const escapedPath = process.env.TEST_ESCAPED_PATH;
+            const port = process.env.TEST_HTTP_PORT;
+
+            // 1. Valid zip harus berhasil diekstrak
+            await TOOL_MAP.get('unzip_file').handler({ zip_path: goodZip, destination_dir: extractDir });
+            const extractedContent = fs.readFileSync(path.join(extractDir, 'sub', 'hello.txt'), 'utf8');
+            if (extractedContent !== 'hello-safe') throw new Error('Valid zip extraction content mismatch');
+
+            // 2. Zip Slip harus ditolak dan tidak boleh menulis keluar extractDir
+            let slipBlocked = false;
+            try {
+              await TOOL_MAP.get('unzip_file').handler({ zip_path: slipZip, destination_dir: extractDir });
+            } catch (err) {
+              slipBlocked = String(err.message).includes('Zip Slip blocked');
+            }
+            if (!slipBlocked || fs.existsSync(escapedPath)) {
+              throw new Error('Zip Slip was not blocked properly');
+            }
+
+            // 3. move_file & copy_file harus menolak root case-insensitive dan copy ke diri sendiri
+            let moveRootBlocked = false;
+            try {
+              await TOOL_MAP.get('move_file').handler({ source_path: rootLower, destination_path: path.join(root, 'moved') });
+            } catch (err) {
+              moveRootBlocked = String(err.message).includes('Refusing to move an allowed root itself');
+            }
+            if (!moveRootBlocked) throw new Error('move_file did not block case-insensitive allowed root');
+
+            const dirA = path.join(root, 'dirA');
+            fs.mkdirSync(dirA, { recursive: true });
+            fs.writeFileSync(path.join(dirA, 'a.txt'), 'a');
+
+            let copySelfBlocked = false;
+            try {
+              await TOOL_MAP.get('copy_file').handler({ source_path: dirA, destination_path: path.join(dirA, 'sub') });
+            } catch (err) {
+              copySelfBlocked = String(err.message).includes('Refusing to copy a directory into itself');
+            }
+            if (!copySelfBlocked) throw new Error('copy_file did not block copying directory into itself');
+
+            let copyRootBlocked = false;
+            try {
+              await TOOL_MAP.get('copy_file').handler({ source_path: dirA, destination_path: rootLower, overwrite: true });
+            } catch (err) {
+              copyRootBlocked = String(err.message).includes('Refusing to overwrite an allowed root itself');
+            }
+            if (!copyRootBlocked) throw new Error('copy_file did not block overwriting allowed root');
+
+            // 4. download_file harus langsung menolak Content-Length > 50 MB tanpa buffer penuh
+            let dlBlocked = false;
+            try {
+              await TOOL_MAP.get('download_file').handler({
+                url: `http://127.0.0.1:${port}/oversized`,
+                path: path.join(root, 'too-big.bin'),
+              });
+            } catch (err) {
+              dlBlocked = String(err.message).includes('50 MB limit');
+            }
+            if (!dlBlocked) throw new Error('download_file did not reject oversized Content-Length');
+
+            // 5. http_request harus memotong respons besar via streaming ke 65536 char dengan truncated=true
+            const httpRes = await TOOL_MAP.get('http_request').handler({ url: `http://127.0.0.1:${port}/huge-text` });
+            const httpPayload = JSON.parse(httpRes.content[0].text);
+            if (!httpPayload.truncated || httpPayload.body.length !== 65536) {
+              throw new Error('http_request did not truncate oversized body cleanly');
+            }
+
+            // 6. sqlite_query harus memotong hasil via iterate() sesuai max_rows
+            const dbPath = path.join(root, 'sample.sqlite');
+            const db = new DatabaseSync(dbPath);
+            db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY);');
+            const ins = db.prepare('INSERT INTO items (id) VALUES (?)');
+            for (let i = 1; i <= 50; i++) ins.run(i);
+            db.close();
+
+            const sqlRes = await TOOL_MAP.get('sqlite_query').handler({
+              db_path: dbPath,
+              query: 'SELECT id FROM items ORDER BY id',
+              max_rows: 5,
+            });
+            const sqlPayload = JSON.parse(sqlRes.content[0].text);
+            if (!sqlPayload.truncated || sqlPayload.rowCount !== 5 || sqlPayload.rows.length !== 5) {
+              throw new Error('sqlite_query iterate cap failed: ' + JSON.stringify(sqlPayload));
+            }
+
+            console.log('OPTIONAL_OK');
+            """);
+
+        try
+        {
+            var (exit, output) = await ProcessRunner.RunCommandAsync(
+                PortablePaths.ResolveNodeExe(),
+                [runnerPath],
+                repo,
+                timeoutSeconds: 45,
+                environment: new Dictionary<string, string>
+                {
+                    ["TEST_ALLOWED_ROOT"] = allowedRoot,
+                    ["TEST_ALLOWED_ROOT_LOWER"] = allowedRoot.ToLowerInvariant(),
+                    ["TEST_GOOD_ZIP"] = goodZip,
+                    ["TEST_SLIP_ZIP"] = slipZip,
+                    ["TEST_EXTRACT_DIR"] = extractDir,
+                    ["TEST_ESCAPED_PATH"] = escapedPath,
+                    ["TEST_HTTP_PORT"] = port.ToString(),
+                });
+
+            Assert.True(exit == 0 && output.Contains("OPTIONAL_OK", StringComparison.Ordinal), $"Exit={exit}, Output={output}");
+            Assert.False(File.Exists(escapedPath));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            _ = await Task.WhenAny(serveTask, Task.Delay(TimeSpan.FromSeconds(1)));
+        }
+    }
+
+    [Fact]
+    public void PortableToolsService_AssetPredicatesAndReleaseBodySha256Parser()
+    {
+        Assert.False(PortableToolsService.IsPortableGit64Asset("PortableGit-2.53.0.2-32-bit.7z.exe"));
+        Assert.False(PortableToolsService.IsPortableGit64Asset("PortableGit-2.53.0.2-64-bit.7z.exe.asc"));
+        Assert.False(PortableToolsService.IsPortableGit64Asset("Git-2.53.0.2-64-bit.exe"));
+        Assert.True(PortableToolsService.IsPortableGit64Asset("PortableGit-2.53.0.2-64-bit.7z.exe"));
+
+        Assert.False(PortableToolsService.IsCloudflaredWindowsAmd64Asset("cloudflared-windows-amd64.exe.sha256"));
+        Assert.False(PortableToolsService.IsCloudflaredWindowsAmd64Asset("cloudflared-windows-amd64.msi"));
+        Assert.True(PortableToolsService.IsCloudflaredWindowsAmd64Asset("cloudflared-windows-amd64.exe"));
+
+        var hashCf = new string('a', 64);
+        var hashCfSig = new string('b', 64);
+        var cfBody = $"""
+        SHA256 Checksums:
+        cloudflared-windows-amd64.exe.sha256: {hashCfSig}
+        cloudflared-windows-amd64.exe: {hashCf}
+        """;
+        Assert.Equal(hashCf, PortableToolsService.ParseReleaseBodySha256(cfBody, "cloudflared-windows-amd64.exe"));
+
+        var hashGit32 = new string('1', 64);
+        var hashGit64 = new string('2', 64);
+        var gitBody = $"""
+        | Filename | SHA-256 |
+        | --- | --- |
+        | `PortableGit-2.53.0.2-32-bit.7z.exe` | `{hashGit32}` |
+        | `PortableGit-2.53.0.2-64-bit.7z.exe` | `{hashGit64}` |
+        """;
+        Assert.Equal(hashGit64, PortableToolsService.ParseReleaseBodySha256(gitBody, "PortableGit-2.53.0.2-64-bit.7z.exe"));
+
+        var hashNode = new string('c', 64);
+        var nodeBody = $"\uFEFF{hashNode}  node-v22.20.0-win-x64.zip\n";
+        Assert.Equal(hashNode, PortableToolsService.ParseReleaseBodySha256(nodeBody, "node-v22.20.0-win-x64.zip"));
+    }
+
+    [Fact]
+    public void CloudflareService_ReLoginDecisionAndSiblingFolderCredentialsCopy()
+    {
+        var t0 = new DateTime(2026, 12, 13, 10, 0, 0, DateTimeKind.Utc);
+        var oldCert = t0.AddDays(-5);
+        var freshCert = t0.AddSeconds(5);
+
+        // Login pertama: cert portable belum ada -> salin dari profil default.
+        Assert.True(CloudflareService.ShouldCopyDefaultCertToPortable(false, DateTime.MinValue, true, oldCert, t0));
+        // Re-login sukses: cert default baru ditulis selama sesi login -> timpa cert portable lama.
+        Assert.True(CloudflareService.ShouldCopyDefaultCertToPortable(true, oldCert, true, freshCert, t0));
+        // Cert default lama (tidak diperbarui saat sesi login) saat portable sudah ada -> jangan timpa.
+        Assert.False(CloudflareService.ShouldCopyDefaultCertToPortable(true, oldCert, true, oldCert, t0));
+        // Default cert tidak ada -> tidak menyalin.
+        Assert.False(CloudflareService.ShouldCopyDefaultCertToPortable(false, DateTime.MinValue, false, DateTime.MinValue, t0));
+
+        // Folder saudara `data\cloudflared-backup` TIDAK boleh dianggap sudah berada di `data\cloudflared`.
+        var siblingDir = Path.Combine(PortablePaths.DataRoot, "cloudflared-backup");
+        Directory.CreateDirectory(siblingDir);
+        var siblingCreds = Path.Combine(siblingDir, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json");
+        File.WriteAllText(siblingCreds, """{"TunnelID":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}""");
+
+        var copiedPath = CloudflareService.EnsureCredentialsInPortableDir(siblingCreds);
+        Assert.Equal(Path.Combine(PortablePaths.CloudflaredDir, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.json"), copiedPath);
+        Assert.True(File.Exists(copiedPath));
+    }
+
+    [Fact]
+    public async Task ProcessRunner_DrainsOutputSupportsCancellationAndRejectsNonZeroVersion()
+    {
+        var (exit, output) = await ProcessRunner.RunCommandAsync(
+            PortablePaths.ResolveNodeExe(),
+            ["-e", "for (let i = 0; i < 200; i++) console.log('LINE-' + i); console.error('ERR-FINAL');"],
+            _tempRoot,
+            timeoutSeconds: 15);
+        Assert.Equal(0, exit);
+        Assert.Contains("LINE-0", output);
+        Assert.Contains("LINE-199", output);
+        Assert.Contains("ERR-FINAL", output);
+
+        // Pembatalan eksternal via CancellationToken harus menghentikan proses dan melempar OperationCanceledException.
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
+        var started = DateTime.UtcNow;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ProcessRunner.RunCommandAsync(
+                PortablePaths.ResolveNodeExe(),
+                ["-e", "setTimeout(() => {}, 10000);"],
+                _tempRoot,
+                timeoutSeconds: 30,
+                ct: cts.Token));
+        Assert.True((DateTime.UtcNow - started).TotalSeconds < 5);
+
+        // Binary yang keluar non-zero sambil menulis error ke stderr tidak boleh dianggap sehat oleh GetVersionAsync.
+        var badCmd = Path.Combine(_tempRoot, "broken-tool.cmd");
+        File.WriteAllText(badCmd, "@echo off\r\necho Fatal error: missing DLL 1>&2\r\nexit /b 1\r\n");
+        var ver = await ProcessRunner.GetVersionAsync(badCmd);
+        Assert.Null(ver);
+    }
+
+    [Fact]
+    public async Task ToolPatchService_OptionalTools_AsyncSpawnNonBlockingAndFetchUrlAndMasking()
+    {
+        var repo = Path.Combine(_tempRoot, "mock-async-repo");
+        var allowedRoot = Path.Combine(_tempRoot, "AsyncRoot");
+        Directory.CreateDirectory(Path.Combine(repo, "src"));
+        Directory.CreateDirectory(allowedRoot);
+
+        File.WriteAllText(
+            Path.Combine(repo, "src", "tools.mjs"),
+            """
+            import fs from 'node:fs';
+            import path from 'node:path';
+
+            const config = { allowedRoots: [process.env.TEST_ALLOWED_ROOT] };
+            function resolveSafePath(p) { return path.resolve(p); }
+            function okJson(obj) { return { content: [{ type: 'text', text: JSON.stringify(obj) }] }; }
+            async function toolListSessions() { return okJson([]); }
+
+            export const TOOLS = [
+              {
+                name: 'list_antigravity_sessions',
+                description: 'List sessions',
+                inputSchema: { type: 'object', properties: {} },
+                handler: toolListSessions,
+              },
+            ];
+
+            export const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+            """);
+
+        var (okApply, detailApply) = await ToolPatchService.ApplyOptionalToolsPatchAsync(
+            repo,
+            ["check_port", "fetch_url", "manage_env_var"]);
+        Assert.True(okApply, detailApply);
+
+        // HTTP server lokal untuk menguji fetch_url (entity invalid + kode HTML + tanpa double-decode).
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource();
+        var serveTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient? client = null;
+                try
+                {
+                    client = await listener.AcceptTcpClientAsync(serverCts.Token);
+                }
+                catch
+                {
+                    break;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var c = client;
+                        await using var s = c.GetStream();
+                        var buf = new byte[4096];
+                        _ = await s.ReadAsync(buf);
+                        var html = "<html><head><title>Doc &amp; Guide</title></head><body><pre><code>&lt;div&gt; &amp;lt; &#99999999;</code></pre></body></html>";
+                        var payload = Encoding.UTF8.GetBytes(html);
+                        var hdr = Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n");
+                        await s.WriteAsync(hdr);
+                        await s.WriteAsync(payload);
+                    }
+                    catch
+                    {
+                        // Abaikan error klien.
+                    }
+                });
+            }
+        });
+
+        var dotenvPath = Path.Combine(allowedRoot, ".env");
+        File.WriteAllLines(dotenvPath,
+        [
+            "SHORT_TOKEN=123456789",
+            "LONG_SECRET=abcdefghijklmnop",
+            "APP_MODE=portable",
+        ]);
+
+        var runnerPath = Path.Combine(repo, "run-async-check.mjs");
+        File.WriteAllText(
+            runnerPath,
+            """
+            import { TOOL_MAP } from './src/tools.mjs';
+
+            const port = Number(process.env.TEST_HTTP_PORT);
+            const dotenvPath = process.env.TEST_DOTENV_PATH;
+
+            // 1. Pastikan check_port (yang menjalankan powershell via __mcpRunProcessAsync) tidak memblokir event loop
+            let ticks = 0;
+            const interval = setInterval(() => { ticks++; }, 20);
+            try {
+              const res = await TOOL_MAP.get('check_port').handler({ port });
+              const data = JSON.parse(res.content[0].text);
+              if (!data.inUse) throw new Error('check_port expected active listener port to be inUse');
+            } finally {
+              clearInterval(interval);
+            }
+            if (ticks < 2) {
+              throw new Error('Event loop appears blocked during check_port (ticks=' + ticks + ')');
+            }
+
+            // 2. Pastikan fetch_url tidak melempar RangeError, menjaga <div> di dalam code block, dan tidak double-decode &amp;lt;
+            const fetchRes = await TOOL_MAP.get('fetch_url').handler({ url: `http://127.0.0.1:${port}/doc` });
+            const fetchData = JSON.parse(fetchRes.content[0].text);
+            if (fetchData.title !== 'Doc & Guide') throw new Error('Unexpected title: ' + fetchData.title);
+            if (!fetchData.markdown.includes('<div> &lt; &#99999999;')) {
+              throw new Error('fetch_url entity decoding wrong: ' + fetchData.markdown);
+            }
+
+            // 3. Pastikan manage_env_var memakai aturan masking ketat (<12 char -> ****, >=12 -> ****last4)
+            const envRes = await TOOL_MAP.get('manage_env_var').handler({ source: 'dotenv', env_path: dotenvPath });
+            const envData = JSON.parse(envRes.content[0].text);
+            const byKey = Object.fromEntries(envData.variables.map((v) => [v.key, v.value]));
+            if (byKey.SHORT_TOKEN !== '****') throw new Error('SHORT_TOKEN should be ****, got: ' + byKey.SHORT_TOKEN);
+            if (byKey.LONG_SECRET !== '****mnop') throw new Error('LONG_SECRET should be ****mnop, got: ' + byKey.LONG_SECRET);
+            if (byKey.APP_MODE !== 'portable') throw new Error('APP_MODE mismatch: ' + byKey.APP_MODE);
+
+            console.log('BATCH2_ASYNC_OK');
+            """);
+
+        try
+        {
+            var (exit, output) = await ProcessRunner.RunCommandAsync(
+                PortablePaths.ResolveNodeExe(),
+                [runnerPath],
+                repo,
+                timeoutSeconds: 45,
+                environment: new Dictionary<string, string>
+                {
+                    ["TEST_ALLOWED_ROOT"] = allowedRoot,
+                    ["TEST_HTTP_PORT"] = port.ToString(),
+                    ["TEST_DOTENV_PATH"] = dotenvPath,
+                });
+
+            Assert.True(exit == 0 && output.Contains("BATCH2_ASYNC_OK", StringComparison.Ordinal), $"Exit={exit}, Output={output}");
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            _ = await Task.WhenAny(serveTask, Task.Delay(TimeSpan.FromSeconds(1)));
+        }
+    }
+
+    [Fact]
+    public async Task SetupService_CloneRepoHandlesTrailingSlashOnExistingRepo()
+    {
+        var repo = Path.Combine(_tempRoot, "existing-mcp");
+        Directory.CreateDirectory(Path.Combine(repo, ".git"));
+        Directory.CreateDirectory(Path.Combine(repo, "src"));
+        File.WriteAllText(
+            Path.Combine(repo, "src", "tools.mjs"),
+            """
+            export const TOOLS = [
+              { name: 'write_file' },
+              { name: 'edit_file' },
+              { name: 'delete_file' },
+              { name: 'delete_directory' },
+              { name: 'create_directory' },
+            ];
+            """);
+
+        var setup = new SetupService();
+        var (ok, detail) = await setup.CloneRepoAsync(repo + Path.DirectorySeparatorChar, _ => { });
+        Assert.True(ok, detail);
+        Assert.Contains("already cloned", detail, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void FallbackStateMachine_SwitchesAfterThreeFailuresRecoversAndDiscardsStaleGeneration()
+    {
+        var sm = new FallbackStateMachine();
+        sm.SetPrimary("Cloudflare");
+
+        var gen = sm.Generation;
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, false, false, true).Action);
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, false, false, true).Action);
+        var switched = sm.Evaluate(gen, true, true, false, false, true);
+        Assert.Equal(FallbackAction.SwitchedToBackup, switched.Action);
+        Assert.Equal("Frp", switched.ActiveTunnel);
+        Assert.Equal("Frp", sm.ActiveTunnel);
+        Assert.NotEqual(gen, sm.Generation);
+
+        // Hasil probe basi dengan generasi lama harus dibuang.
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, false, true, false).Action);
+        Assert.Equal("Frp", sm.ActiveTunnel);
+
+        // Primary pulih 3x berturut-turut -> kembali ke Cloudflare.
+        var gen2 = sm.Generation;
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen2, true, true, false, true, true).Action);
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen2, true, true, false, true, true).Action);
+        var recovered = sm.Evaluate(gen2, true, true, false, true, true);
+        Assert.Equal(FallbackAction.SwitchedBackToPrimary, recovered.Action);
+        Assert.Equal("Cloudflare", recovered.ActiveTunnel);
+    }
+
+    [Fact]
+    public void FallbackStateMachine_WarnsOnceWhenBothDownAndSwitchesWhenBackupRecovers()
+    {
+        var sm = new FallbackStateMachine();
+        sm.SetPrimary("Cloudflare");
+        var gen = sm.Generation;
+
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, false, false, false).Action);
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, false, false, false).Action);
+        var warn = sm.Evaluate(gen, true, true, false, false, false);
+        Assert.Equal(FallbackAction.BothUnreachableWarning, warn.Action);
+        Assert.Equal("Cloudflare", sm.ActiveTunnel);
+
+        // Tick ke-4 saat keduanya masih mati tidak boleh mengulang warning.
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, false, false, false).Action);
+
+        // Begitu backup pulih sementara primary masih mati (streak >= 3), langsung pindah ke backup.
+        var switched = sm.Evaluate(gen, true, true, false, false, true);
+        Assert.Equal(FallbackAction.SwitchedToBackup, switched.Action);
+        Assert.Equal("Frp", sm.ActiveTunnel);
+    }
+
+    [Fact]
+    public void FallbackStateMachine_InstantProcessExitSwitchAndBoundedQuickTunnelWarmup()
+    {
+        var sm = new FallbackStateMachine();
+        sm.SetPrimary("Cloudflare");
+
+        // Proses primary mati sementara backup sehat -> failover instan di tick pertama.
+        var instantFailover = sm.Evaluate(sm.Generation, isTunnelRunning: false, isFrpRunning: true, false, false, true);
+        Assert.Equal(FallbackAction.SwitchedToBackup, instantFailover.Action);
+        Assert.Equal("Frp", sm.ActiveTunnel);
+
+        // Proses backup mati sementara primary sehat -> pulih instan di tick pertama.
+        var instantRecovery = sm.Evaluate(sm.Generation, isTunnelRunning: true, isFrpRunning: false, false, true, false);
+        Assert.Equal(FallbackAction.SwitchedBackToPrimary, instantRecovery.Action);
+        Assert.Equal("Cloudflare", sm.ActiveTunnel);
+
+        // Quick Tunnel warm-up: 6 tick pertama tidak dihitung gagal; setelah itu 3 tick gagal -> failover.
+        var gen = sm.Generation;
+        for (var i = 0; i < FallbackStateMachine.QuickTunnelMaxWarmupTicks; i++)
+        {
+            Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, cloudflareWaitingForUrl: true, cloudflareOk: false, frpOk: true).Action);
+        }
+
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, cloudflareWaitingForUrl: true, cloudflareOk: false, frpOk: true).Action);
+        Assert.Equal(FallbackAction.None, sm.Evaluate(gen, true, true, cloudflareWaitingForUrl: true, cloudflareOk: false, frpOk: true).Action);
+        var afterWarmup = sm.Evaluate(gen, true, true, cloudflareWaitingForUrl: true, cloudflareOk: false, frpOk: true);
+        Assert.Equal(FallbackAction.SwitchedToBackup, afterWarmup.Action);
+        Assert.Equal("Frp", sm.ActiveTunnel);
+    }
+
+    [Fact]
+    public void CloudflareService_NormalizeDomainAndPortablePathsIsInsideDataRoot()
+    {
+        Assert.Equal("mcp.example.test", CloudflareService.NormalizeDomain("https://mcp.example.test/"));
+        Assert.Equal("mcp.example.test", CloudflareService.NormalizeDomain("http://mcp.example.test/mcp"));
+        Assert.Equal("mcp.example.test", CloudflareService.NormalizeDomain("https://http://mcp.example.test/path?q=1"));
+        Assert.Equal("mcp.example.test", CloudflareService.NormalizeDomain("  mcp.example.test. "));
+        Assert.Equal(string.Empty, CloudflareService.NormalizeDomain("   "));
+
+        Assert.True(PortablePaths.IsInsideDataRoot(PortablePaths.DataRoot));
+        Assert.True(PortablePaths.IsInsideDataRoot(PortablePaths.CloudflaredExe));
+        Assert.False(PortablePaths.IsInsideDataRoot(Path.Combine(PortablePaths.AppRoot, "data-backup", "tool.exe")));
+        Assert.False(PortablePaths.IsInsideDataRoot(@"C:\Windows\System32\cmd.exe"));
+    }
+
+    [Fact]
+    public async Task ManagedProcess_FiresExitedOnceOnNaturalExitAndRefusesStartAfterDispose()
+    {
+        var exitCount = 0;
+        var exitedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sawHi = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var mp = new ManagedProcess();
+        mp.Exited += _ =>
+        {
+            Interlocked.Increment(ref exitCount);
+            exitedTcs.TrySetResult();
+        };
+
+        var started = mp.Start(
+            PortablePaths.ResolveNodeExe(),
+            ["-e", "console.log('hi-managed');"],
+            _tempRoot,
+            (_, line) =>
+            {
+                if (line.Contains("hi-managed", StringComparison.Ordinal))
+                {
+                    sawHi.TrySetResult();
+                }
+            });
+
+        Assert.True(started);
+        await Task.WhenAll(exitedTcs.Task, sawHi.Task).WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(100);
+        Assert.Equal(1, Volatile.Read(ref exitCount));
+        Assert.False(mp.IsRunning);
+
+        mp.Dispose();
+        Assert.False(mp.Start(PortablePaths.ResolveNodeExe(), ["-v"], _tempRoot, (_, _) => { }));
     }
 }
 

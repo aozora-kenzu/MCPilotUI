@@ -279,7 +279,7 @@
 
                     <StackPanel Orientation="Horizontal" Spacing="16">
                       <RadioButton GroupName="ControlTunnelMode" Content="Named Tunnel" IsChecked="{Binding UseNamedTunnel}" />
-                      <RadioButton GroupName="ControlTunnelMode" Content="Quick Tunnel" IsChecked="{Binding !UseNamedTunnel}" />
+                      <RadioButton GroupName="ControlTunnelMode" Content="Quick Tunnel" IsChecked="{Binding !UseNamedTunnel, Mode=OneWay}" />
                     </StackPanel>
 
                     <Grid ColumnDefinitions="*,Auto">
@@ -462,7 +462,7 @@
             <!-- STEP 1: Portable Tools -->
             <Border Classes="card" IsVisible="{Binding Setup.IsStep0}">
               <StackPanel Spacing="12">
-                <TextBlock Text="Portable Runtime Binaries (Node.js 22, cloudflared, PortableGit)" Classes="h2" TextWrapping="Wrap" />
+                <TextBlock Text="Portable Runtime Binaries (Node.js 22, cloudflared, PortableGit, frpc)" Classes="h2" TextWrapping="Wrap" />
                 <ItemsControl ItemsSource="{Binding Setup.ToolItems}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="m:PrereqItem">
@@ -540,7 +540,7 @@
                 <TextBlock Text="Tunnel Mode &amp; MCP .env Configuration" Classes="h2" />
                 <StackPanel Orientation="Horizontal" Spacing="18">
                   <RadioButton GroupName="WizardTunnelMode" Content="Named Tunnel (custom domain)" IsChecked="{Binding Setup.UseNamedTunnel}" />
-                  <RadioButton GroupName="WizardTunnelMode" Content="Quick Tunnel (random trycloudflare.com)" IsChecked="{Binding !Setup.UseNamedTunnel}" />
+                  <RadioButton GroupName="WizardTunnelMode" Content="Quick Tunnel (random trycloudflare.com)" IsChecked="{Binding Setup.IsQuickTunnel, Mode=OneWay}" />
                 </StackPanel>
 
                 <StackPanel Spacing="8" IsVisible="{Binding Setup.UseNamedTunnel}">
@@ -813,7 +813,7 @@
                 <TextBox Text="{Binding FrpPublicUrl}" PlaceholderText="https://mcp.example.com" />
 
                 <TextBlock Text="frp Token (masked, never logged)" Classes="sec" />
-                <TextBox Text="{Binding FrpToken}" PasswordChar="*" PlaceholderText="Paste frp auth token from the droplet" />
+                <TextBox Text="{Binding FrpToken}" PasswordChar="*" PlaceholderText="Paste frp auth token from your frps server" />
                 <TextBlock Text="Saved token (masked):" Classes="sec" />
                 <TextBlock Text="{Binding FrpTokenMasked}" Classes="muted" FontSize="11.5" />
 
@@ -1099,8 +1099,8 @@
           </StackPanel>
           <TextBlock Text="{Binding ConfirmMessage}" Classes="sec" TextWrapping="Wrap" LineHeight="19" />
           <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-            <Button Classes="btn" Command="{Binding ConfirmModalCancelCommand}" Content="Cancel" MinWidth="88" />
-            <Button Classes="btn danger" Command="{Binding ConfirmModalAcceptCommand}" Content="{Binding ConfirmButtonText}" MinWidth="110" />
+            <Button Classes="btn" Command="{Binding ConfirmModalCancelCommand}" Content="Cancel" MinWidth="88" IsCancel="True" />
+            <Button Classes="btn danger" Command="{Binding ConfirmModalAcceptCommand}" Content="{Binding ConfirmButtonText}" MinWidth="110" IsDefault="True" />
           </StackPanel>
         </StackPanel>
       </Border>

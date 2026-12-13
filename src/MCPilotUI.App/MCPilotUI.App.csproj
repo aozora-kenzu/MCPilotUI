@@ -13,15 +13,13 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
 
-    <!-- Identitas aplikasi & metadata versi -->
+    <!-- Identitas aplikasi & metadata versi (AssemblyVersion & FileVersion diturunkan otomatis dari Version) -->
     <AssemblyName>MCPilotUI</AssemblyName>
     <RootNamespace>MCPilotUI.App</RootNamespace>
     <Version>1.1.0</Version>
-    <AssemblyVersion>1.1.0.0</AssemblyVersion>
-    <FileVersion>1.1.0.0</FileVersion>
     <Product>MCPilotUI</Product>
     <Title>MCPilotUI</Title>
-    <Description>Portable Windows manager for local MCP server and Cloudflare Tunnel with Zed-inspired GitHub Dark UI.</Description>
+    <Description>Portable Windows manager for local MCP server, Cloudflare Tunnel, and frp Tunnel with Zed-inspired GitHub Dark UI.</Description>
     <Authors>Aozora Kenzu</Authors>
     <Company>AKZ Team</Company>
     <Copyright>Copyright (c) 2026 Aozora Kenzu / AKZ Team</Copyright>

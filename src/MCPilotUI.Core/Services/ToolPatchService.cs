@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -115,7 +116,7 @@ public static class ToolPatchService
 
         try
         {
-            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, new[] { "-", repoPath }, script);
+            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, new[] { "--input-type=module", "-", repoPath }, script);
             var line = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
             try
             {
@@ -163,7 +164,7 @@ public static class ToolPatchService
 
         try
         {
-            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, new[] { "-", repoPath, listArg }, script);
+            var (exitCode, output, error) = await RunNodeStdinAsync(nodeExe, new[] { "--input-type=module", "-", repoPath, listArg }, script);
             var line = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
             try
             {
@@ -200,8 +201,10 @@ public static class ToolPatchService
     private static async Task<(int ExitCode, string Output, string Error)> RunNodeStdinAsync(
         string nodeExe,
         IEnumerable<string> arguments,
-        string script)
+        string script,
+        int timeoutSeconds = 60)
     {
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var startInfo = new ProcessStartInfo
         {
             FileName = nodeExe,
@@ -209,6 +212,9 @@ public static class ToolPatchService
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardInputEncoding = utf8NoBom,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
         };
         foreach (var arg in arguments)
@@ -218,15 +224,49 @@ public static class ToolPatchService
 
         using var process = new Process { StartInfo = startInfo };
         process.Start();
-        await process.StandardInput.WriteAsync(script);
-        process.StandardInput.Close();
 
-        var outTask = process.StandardOutput.ReadToEndAsync();
-        var errTask = process.StandardError.ReadToEndAsync();
-        await Task.WhenAll(outTask, errTask);
-        await process.WaitForExitAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        // Mulai membaca stdout/stderr SEBELUM menulis skrip 64 KB ke stdin agar
+        // buffer pipe tidak pernah mengalami deadlock bila node menulis error lebih awal.
+        var outTask = process.StandardOutput.ReadToEndAsync(cts.Token);
+        var errTask = process.StandardError.ReadToEndAsync(cts.Token);
 
-        return (process.ExitCode, outTask.Result, errTask.Result);
+        try
+        {
+            try
+            {
+                await process.StandardInput.WriteAsync(script.AsMemory(), cts.Token);
+                await process.StandardInput.FlushAsync(cts.Token);
+            }
+            catch (IOException)
+            {
+                // Node mungkin sudah keluar lebih awal (mis. error argumen); lanjut baca stderr.
+            }
+            finally
+            {
+                process.StandardInput.Close();
+            }
+
+            await process.WaitForExitAsync(cts.Token);
+            await Task.WhenAll(outTask, errTask);
+            return (process.ExitCode, outTask.Result, errTask.Result);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best-effort kill on timeout.
+            }
+
+            return (-1, string.Empty, $"Node patcher timed out after {timeoutSeconds}s.");
+        }
     }
 }
 

@@ -118,10 +118,16 @@ public partial class App : Application
 
         try
         {
+            WindowIcon trayWindowIcon;
+            using (var iconStream = AssetLoader.Open(new Uri("avares://MCPilotUI/Assets/app-icon.ico")))
+            {
+                trayWindowIcon = new WindowIcon(iconStream);
+            }
+
             var icon = new TrayIcon
             {
-                Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://MCPilotUI/Assets/app-icon.ico"))),
-                ToolTipText = "MCPilotUI - Portable MCP Server & Cloudflare Tunnel Manager",
+                Icon = trayWindowIcon,
+                ToolTipText = "MCPilotUI - Portable MCP Server & Tunnel Manager",
                 IsVisible = true,
             };
 
@@ -226,16 +232,31 @@ public partial class App : Application
 
     private static void StopShowWindowPipeServer()
     {
+        var cts = Interlocked.Exchange(ref _showWindowPipeCts, null);
+        if (cts is null)
+        {
+            return;
+        }
+
         try
         {
-            _showWindowPipeCts?.Cancel();
+            cts.Cancel();
         }
         catch
         {
             // Ignore cancellation errors during exit.
         }
-
-        _showWindowPipeCts = null;
+        finally
+        {
+            try
+            {
+                cts.Dispose();
+            }
+            catch
+            {
+                // Ignore disposal errors during exit.
+            }
+        }
     }
 
     private void UpdateTrayVisibility(MainViewModel vm)

@@ -17,12 +17,13 @@ public partial class SetupViewModel : ObservableObject
     private readonly PortableToolsService _tools = new();
     private readonly SetupService _setup = new();
     private CancellationTokenSource? _cts;
+    private bool _checkingLogin;
 
     public SetupViewModel(MainViewModel parent)
     {
         _parent = parent;
         RepoPath = parent.RepoPath;
-        Domain = parent.PublicUrl.Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase).TrimEnd('/');
+        Domain = CloudflareService.NormalizeDomain(parent.PublicUrl);
         TunnelName = parent.TunnelName;
         UseNamedTunnel = parent.UseNamedTunnel;
         SyncAllowedRootsFromString(parent.EnvAllowedRoots);
@@ -182,11 +183,24 @@ public partial class SetupViewModel : ObservableObject
     [RelayCommand]
     public async Task RefreshLoginStatusAsync()
     {
-        LoginStatusText = "Verifying Cloudflare login...";
-        var (ok, detail) = await CloudflareService.CheckLoginAsync(Log);
-        IsLoggedIn = ok;
-        LoginStatusText = detail;
-        Log(detail);
+        if (_checkingLogin)
+        {
+            return;
+        }
+
+        _checkingLogin = true;
+        try
+        {
+            LoginStatusText = "Verifying Cloudflare login...";
+            var (ok, detail) = await CloudflareService.CheckLoginAsync(Log);
+            IsLoggedIn = ok;
+            LoginStatusText = detail;
+            Log(detail);
+        }
+        finally
+        {
+            _checkingLogin = false;
+        }
     }
 
     private IProgress<DownloadProgress> ProgressReporter(string toolName)
@@ -260,8 +274,10 @@ public partial class SetupViewModel : ObservableObject
 
         IsBusy = true;
         _parent.EnsureLogDrawerOpen();
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
+        var cts = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _cts, cts);
+        prev?.Dispose();
+        var token = cts.Token;
         try
         {
             if (DownloadItems.Count == 0)
@@ -329,18 +345,34 @@ public partial class SetupViewModel : ObservableObject
         }
         finally
         {
-            _cts?.Dispose();
-            _cts = null;
+            var cur = Interlocked.Exchange(ref _cts, null);
+            cur?.Dispose();
             IsBusy = false;
         }
     }
 
     /// <summary>Cancels any in-flight tool download. Called by
     /// MainViewModel.Shutdown() so a download cannot outlive the app.</summary>
-    public void CancelDownloads() => _cts?.Cancel();
+    public void CancelDownloads()
+    {
+        var cur = Volatile.Read(ref _cts);
+        if (cur is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cur.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Download sudah selesai tepat saat pembatalan dipanggil.
+        }
+    }
 
     [RelayCommand]
-    private void CancelDownload() => _cts?.Cancel();
+    private void CancelDownload() => CancelDownloads();
 
     // --- Langkah 2: Clone Repo & Auto-Patch 15 Tools ---
     [RelayCommand]
@@ -483,9 +515,20 @@ public partial class SetupViewModel : ObservableObject
         McpPort = parsedPort;
         McpPortText = parsedPort.ToString();
 
-        var publicUrl = UseNamedTunnel
-            ? "https://" + Domain.Trim().Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase).TrimEnd('/')
-            : string.Empty;
+        var cleanDomain = CloudflareService.NormalizeDomain(Domain);
+        if (UseNamedTunnel && string.IsNullOrWhiteSpace(cleanDomain))
+        {
+            ProgressText = "Enter a valid domain first (required for Named Tunnel).";
+            _parent.ShowToast("Valid domain is required for Named Tunnel.");
+            return;
+        }
+
+        if (UseNamedTunnel)
+        {
+            Domain = cleanDomain;
+        }
+
+        var publicUrl = UseNamedTunnel ? "https://" + cleanDomain : string.Empty;
 
         var (ok, detail) = _setup.WriteEnv(RepoPath.Trim(), joinedRoots, publicUrl, McpPortText);
         Log(detail);
@@ -550,7 +593,8 @@ public partial class SetupViewModel : ObservableObject
         ProgressText = "Creating Named Tunnel and routing DNS by Tunnel ID...";
         try
         {
-            var cleanDomain = Domain.Trim().Replace("https://", string.Empty, StringComparison.OrdinalIgnoreCase).TrimEnd('/');
+            var cleanDomain = CloudflareService.NormalizeDomain(Domain);
+            Domain = cleanDomain;
             var (ok, detail) = await _setup.CreateTunnelAsync(TunnelName.Trim(), cleanDomain, Log, McpPort);
             Log(detail);
             ProgressText = detail;
@@ -590,16 +634,30 @@ public partial class SetupViewModel : ObservableObject
             if (!wasRunning)
             {
                 await _parent.StartMcpCommand.ExecuteAsync(null);
-                await Task.Delay(2500);
             }
 
-            var (ok, detail) = await _setup.TestHealthAsync(McpPort);
+            // Polling /health hingga ~8 detik (keluar segera saat sehat atau bila proses MCP mati).
+            var ok = false;
+            var detail = $"No /health response on port {McpPort}. Is the MCP server running?";
+            for (var attempt = 0; attempt < 16; attempt++)
+            {
+                (ok, detail) = await _setup.TestHealthAsync(McpPort);
+                if (ok || (!wasRunning && !_parent.IsMcpRunning))
+                {
+                    break;
+                }
+
+                await Task.Delay(500);
+            }
+
             Log(detail);
             ProgressText = detail;
             if (ok)
             {
                 IsDone = true;
-                DoneText = "Setup test passed! MCP was stopped after the check. Switch to Control tab to Start All.";
+                DoneText = wasRunning
+                    ? "Setup test passed! MCP server is healthy and running."
+                    : "Setup test passed! MCP was stopped after the check. Switch to Control tab to Start All.";
                 Log(DoneText);
                 _parent.ShowToast("MCP health test passed!");
             }

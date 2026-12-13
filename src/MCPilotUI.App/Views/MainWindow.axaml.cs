@@ -184,13 +184,14 @@ public partial class MainWindow : Window
             var isMaximized = WindowState == WindowState.Maximized ||
                               (WindowState == WindowState.Minimized && _wasMaximizedBeforeMinimize);
 
-            var s = SettingsService.Load();
-            s.WindowWidth = Math.Round(_normalWidth);
-            s.WindowHeight = Math.Round(_normalHeight);
-            s.WindowX = _normalPosition?.X;
-            s.WindowY = _normalPosition?.Y;
-            s.WindowMaximized = isMaximized;
-            SettingsService.Save(s);
+            SettingsService.Update(s =>
+            {
+                s.WindowWidth = Math.Round(_normalWidth);
+                s.WindowHeight = Math.Round(_normalHeight);
+                s.WindowX = _normalPosition?.X;
+                s.WindowY = _normalPosition?.Y;
+                s.WindowMaximized = isMaximized;
+            });
         }
         catch
         {

@@ -75,4 +75,29 @@ public static class PortablePaths
 
     /// <summary>Memastikan folder data utama tersedia.</summary>
     public static void EnsureDataRoot() => Directory.CreateDirectory(DataRoot);
+
+    /// <summary>Memeriksa apakah path absolut berada tepat di dalam folder portable data\ (anti-prefix folder saudara).</summary>
+    public static bool IsInsideDataRoot(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            var fullTarget = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path.Trim()));
+            var fullData = Path.TrimEndingDirectorySeparator(Path.GetFullPath(DataRoot));
+            if (string.Equals(fullTarget, fullData, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return fullTarget.StartsWith(fullData + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

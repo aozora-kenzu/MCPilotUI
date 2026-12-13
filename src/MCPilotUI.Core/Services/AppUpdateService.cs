@@ -316,7 +316,12 @@ public static class AppUpdateService
                 CreateNoWindow = true,
                 ArgumentList = { "/c", scriptPath },
             };
-            Process.Start(startInfo);
+            using var proc = Process.Start(startInfo);
+            if (proc is null)
+            {
+                return (false, "Could not start the update helper process.");
+            }
+
             return (true, "Update staged. Restarting MCPilotUI...");
         }
         catch (Exception ex)

@@ -23,8 +23,25 @@ internal static class Program
             return 0;
         }
 
-        BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
-        return 0;
+        try
+        {
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            return 0;
+        }
+        finally
+        {
+            try
+            {
+                _singleInstanceMutex?.ReleaseMutex();
+            }
+            catch
+            {
+                // Abaikan bila thread tidak lagi memegang kepemilikan mutex.
+            }
+
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+        }
     }
 
     private static int RunSelfTest()
@@ -57,24 +74,6 @@ internal static class Program
             _singleInstanceMutex.Dispose();
             _singleInstanceMutex = null;
             return false;
-        }
-        catch (AbandonedMutexException)
-        {
-            // The previous instance crashed while holding the mutex: per the
-            // Mutex docs, this thread now OWNS the abandoned mutex. The
-            // constructor threw before assigning _singleInstanceMutex, so
-            // re-create the object (it just opens the same named mutex) and
-            // start normally instead of leaking ownership / returning early.
-            try
-            {
-                _singleInstanceMutex = new Mutex(false, "MCPilotUI-SingleInstance", out _);
-            }
-            catch
-            {
-                _singleInstanceMutex = null;
-            }
-
-            return true;
         }
         catch
         {

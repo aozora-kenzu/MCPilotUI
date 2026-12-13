@@ -63,8 +63,32 @@ const HANDLER_MAP = {
   try {
     const res = await fetch(url, { signal: controller.signal, redirect: 'follow' });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > maxBytes) throw new Error('File exceeds 50 MB limit (' + buf.length + ' bytes)');
+    const contentLength = Number(res.headers.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      controller.abort();
+      throw new Error('File exceeds 50 MB limit (' + contentLength + ' bytes)');
+    }
+    const chunks = [];
+    let totalBytes = 0;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            controller.abort();
+            throw new Error('File exceeds 50 MB limit (>' + maxBytes + ' bytes)');
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const buf = Buffer.concat(chunks, totalBytes);
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
     fs.writeFileSync(destPath, buf);
     return okJson({ downloaded: destPath, url, bytes: buf.length, contentType: res.headers.get('content-type') || '' });
@@ -80,19 +104,17 @@ const HANDLER_MAP = {
   const stat = fs.statSync(srcDir);
   if (!stat.isDirectory()) throw new Error('Not a directory: ' + srcDir);
   fs.mkdirSync(path.dirname(destZip), { recursive: true });
-  const { spawnSync } = await import('node:child_process');
   if (process.platform === 'win32') {
-    const r = spawnSync('powershell', [
+    const r = await __mcpRunProcessAsync('powershell', [
       '-NoProfile', '-NonInteractive', '-Command',
       'Compress-Archive -LiteralPath $env:MCP_ZIP_SRC -DestinationPath $env:MCP_ZIP_DST -Force',
     ], {
-      encoding: 'utf8',
       timeout: 120_000,
       env: { ...process.env, MCP_ZIP_SRC: srcDir, MCP_ZIP_DST: destZip },
     });
     if (r.status !== 0) throw new Error('Compress-Archive failed: ' + (r.stderr || r.stdout || 'unknown error').trim());
   } else {
-    const r = spawnSync('zip', ['-r', destZip, '.'], { cwd: srcDir, encoding: 'utf8', timeout: 120_000 });
+    const r = await __mcpRunProcessAsync('zip', ['-r', destZip, '.'], { cwd: srcDir, timeout: 120_000 });
     if (r.status !== 0) throw new Error('zip failed: ' + (r.stderr || r.stdout || 'unknown error').trim());
   }
   const size = fs.statSync(destZip).size;
@@ -105,19 +127,89 @@ const HANDLER_MAP = {
   const stat = fs.statSync(zipPath);
   if (!stat.isFile()) throw new Error('Not a file: ' + zipPath);
   fs.mkdirSync(destDir, { recursive: true });
-  const { spawnSync } = await import('node:child_process');
   if (process.platform === 'win32') {
-    const r = spawnSync('powershell', [
-      '-NoProfile', '-NonInteractive', '-Command',
-      'Expand-Archive -LiteralPath $env:MCP_ZIP_SRC -DestinationPath $env:MCP_ZIP_DST -Force',
-    ], {
-      encoding: 'utf8',
+    const psScript = [
+      '$ErrorActionPreference = "Stop"',
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      '$zipPath = $env:MCP_ZIP_SRC',
+      '$destDir = [System.IO.Path]::GetFullPath($env:MCP_ZIP_DST)',
+      '$sep = [System.IO.Path]::DirectorySeparatorChar',
+      '$altSep = [System.IO.Path]::AltDirectorySeparatorChar',
+      '$destTrimmed = $destDir.TrimEnd($sep, $altSep)',
+      '$destPrefix = $destTrimmed + $sep',
+      '$maxEntries = 10000',
+      '$maxTotalBytes = [int64](500 * 1024 * 1024)',
+      '$zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)',
+      'try {',
+      '  if ($zip.Entries.Count -gt $maxEntries) {',
+      '    throw ("Zip archive exceeds maximum allowed entry count (" + $maxEntries + ").")',
+      '  }',
+      '  [int64]$totalBytes = 0',
+      '  foreach ($entry in $zip.Entries) {',
+      '    $rel = $entry.FullName -replace "/", $sep',
+      '    if ([System.IO.Path]::IsPathRooted($rel)) {',
+      '      throw ("Unsafe zip entry path (rooted): " + $entry.FullName)',
+      '    }',
+      '    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destDir, $rel))',
+      '    if (-not ($targetPath.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or $targetPath.Equals($destTrimmed, [System.StringComparison]::OrdinalIgnoreCase))) {',
+      '      throw ("Unsafe zip entry path (Zip Slip blocked): " + $entry.FullName)',
+      '    }',
+      '    $totalBytes += $entry.Length',
+      '    if ($totalBytes -gt $maxTotalBytes) {',
+      '      throw "Zip archive exceeds maximum uncompressed size (500 MB)."',
+      '    }',
+      '  }',
+      '  [int64]$writtenBytes = 0',
+      '  $buf = New-Object byte[] 81920',
+      '  foreach ($entry in $zip.Entries) {',
+      '    $rel = $entry.FullName -replace "/", $sep',
+      '    $targetPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destDir, $rel))',
+      '    if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith([string][char]92)) {',
+      '      [System.IO.Directory]::CreateDirectory($targetPath) | Out-Null',
+      '      continue',
+      '    }',
+      '    $parentDir = [System.IO.Path]::GetDirectoryName($targetPath)',
+      '    if ($parentDir) { [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null }',
+      '    $inStream = $entry.Open()',
+      '    try {',
+      '      $outStream = [System.IO.File]::Create($targetPath)',
+      '      try {',
+      '        while (($n = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {',
+      '          $writtenBytes += $n',
+      '          if ($writtenBytes -gt $maxTotalBytes) {',
+      '            throw "Zip archive exceeded maximum uncompressed size during extraction (500 MB)."',
+      '          }',
+      '          $outStream.Write($buf, 0, $n)',
+      '        }',
+      '      } finally { $outStream.Dispose() }',
+      '    } finally { $inStream.Dispose() }',
+      '  }',
+      '} finally {',
+      '  $zip.Dispose()',
+      '}',
+    ].join('\\n');
+    const r = await __mcpRunProcessAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
       timeout: 120_000,
       env: { ...process.env, MCP_ZIP_SRC: zipPath, MCP_ZIP_DST: destDir },
     });
-    if (r.status !== 0) throw new Error('Expand-Archive failed: ' + (r.stderr || r.stdout || 'unknown error').trim());
+    if (r.status !== 0) throw new Error('unzip_file failed: ' + (r.stderr || r.stdout || 'unknown error').trim());
   } else {
-    const r = spawnSync('unzip', ['-o', zipPath, '-d', destDir], { encoding: 'utf8', timeout: 120_000 });
+    const listRes = await __mcpRunProcessAsync('unzip', ['-Z1', zipPath], { timeout: 30_000 });
+    if (listRes.status !== 0) throw new Error('unzip list failed: ' + (listRes.stderr || listRes.stdout || 'unknown error').trim());
+    const entries = (listRes.stdout || '').split(/\\r?\\n/).filter(Boolean);
+    if (entries.length > 10000) throw new Error('Zip archive exceeds maximum allowed entry count (10000).');
+    const resolvedDest = path.resolve(destDir);
+    const destPrefix = resolvedDest.endsWith(path.sep) ? resolvedDest : resolvedDest + path.sep;
+    for (const entry of entries) {
+      if (path.isAbsolute(entry) || entry.startsWith('\\\\')) {
+        throw new Error('Unsafe zip entry path (rooted): ' + entry);
+      }
+      const target = path.resolve(resolvedDest, entry);
+      if (target !== resolvedDest && !target.startsWith(destPrefix)) {
+        throw new Error('Unsafe zip entry path (Zip Slip blocked): ' + entry);
+      }
+    }
+    const r = await __mcpRunProcessAsync('unzip', ['-o', zipPath, '-d', destDir], { timeout: 120_000 });
     if (r.status !== 0) throw new Error('unzip failed: ' + (r.stderr || r.stdout || 'unknown error').trim());
   }
   return okJson({ extracted: zipPath, destination: destDir });
@@ -126,7 +218,8 @@ const HANDLER_MAP = {
   sqlite_query: `async function toolSqliteQuery(args) {
   const dbPath = resolveSafePath(args.db_path);
   const sql = String(args.query ?? '').trim();
-  const maxRows = Math.min(Math.max(Number(args.max_rows ?? 200), 1), 1000);
+  const parsedMax = Number(args.max_rows ?? 200);
+  const maxRows = Math.min(Math.max(Number.isFinite(parsedMax) ? Math.trunc(parsedMax) : 200, 1), 1000);
   if (!sql) throw new Error('query is required');
   if (!/^(SELECT|PRAGMA|EXPLAIN|WITH)\\b/i.test(sql)) {
     throw new Error('Only read-only queries (SELECT, PRAGMA, EXPLAIN, WITH) are allowed');
@@ -143,9 +236,22 @@ const HANDLER_MAP = {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const stmt = db.prepare(sql);
-    const rows = stmt.all();
-    const truncated = rows.length > maxRows;
-    return okJson({ db: dbPath, rowCount: rows.length, truncated, rows: truncated ? rows.slice(0, maxRows) : rows });
+    const rows = [];
+    let truncated = false;
+    if (typeof stmt.iterate === 'function') {
+      for (const row of stmt.iterate()) {
+        if (rows.length >= maxRows) {
+          truncated = true;
+          break;
+        }
+        rows.push(row);
+      }
+    } else {
+      const allRows = stmt.all();
+      truncated = allRows.length > maxRows;
+      rows.push(...(truncated ? allRows.slice(0, maxRows) : allRows));
+    }
+    return okJson({ db: dbPath, rowCount: rows.length, truncated, rows });
   } finally {
     db.close();
   }
@@ -155,8 +261,10 @@ const HANDLER_MAP = {
   const url = String(args.url ?? '').trim();
   if (!/^https?:\\/\\//i.test(url)) throw new Error('Only http:// and https:// URLs are allowed');
   const method = String(args.method ?? 'GET').toUpperCase();
-  const timeoutMs = Math.min(Math.max(Number(args.timeout_ms ?? 15000), 1000), 60000);
+  const parsedTimeout = Number(args.timeout_ms ?? 15000);
+  const timeoutMs = Math.min(Math.max(Number.isFinite(parsedTimeout) ? Math.trunc(parsedTimeout) : 15000, 1000), 60000);
   const maxBodyChars = 65536;
+  const maxReadBytes = maxBodyChars * 4;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -166,8 +274,34 @@ const HANDLER_MAP = {
       init.body = typeof args.body === 'string' ? args.body : JSON.stringify(args.body);
     }
     const res = await fetch(url, init);
-    const rawBody = await res.text();
-    const truncated = rawBody.length > maxBodyChars;
+    const chunks = [];
+    let keptBytes = 0;
+    let byteTruncated = false;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (keptBytes + value.byteLength > maxReadBytes) {
+            const remain = maxReadBytes - keptBytes;
+            if (remain > 0) {
+              chunks.push(Buffer.from(value.buffer, value.byteOffset, remain));
+              keptBytes += remain;
+            }
+            byteTruncated = true;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          keptBytes += value.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const rawBody = new TextDecoder('utf-8', { fatal: false }).decode(Buffer.concat(chunks, keptBytes));
+    const truncated = byteTruncated || rawBody.length > maxBodyChars;
     const headersObj = {};
     res.headers.forEach((v, k) => { headersObj[k] = v; });
     return okJson({
@@ -176,7 +310,7 @@ const HANDLER_MAP = {
       statusText: res.statusText,
       headers: headersObj,
       truncated,
-      body: truncated ? rawBody.slice(0, maxBodyChars) : rawBody,
+      body: rawBody.length > maxBodyChars ? rawBody.slice(0, maxBodyChars) : rawBody,
     });
   } finally {
     clearTimeout(timer);
@@ -187,16 +321,15 @@ const HANDLER_MAP = {
   const projectPath = resolveSafePath(args.project_path);
   const message = String(args.message ?? '').trim();
   if (!message) throw new Error('Commit message is required');
-  const { spawnSync } = await import('node:child_process');
   const files = Array.isArray(args.files) ? args.files.map((f) => String(f)).filter(Boolean) : [];
   if (files.length > 0) {
-    const addRes = spawnSync('git', ['add', '--', ...files], { cwd: projectPath, encoding: 'utf8', timeout: 60_000 });
+    const addRes = await __mcpRunProcessAsync('git', ['add', '--', ...files], { cwd: projectPath, timeout: 60_000 });
     if (addRes.status !== 0) throw new Error('git add failed: ' + (addRes.stderr || addRes.stdout || '').trim());
   } else if (args.stage_all !== false) {
-    const addRes = spawnSync('git', ['add', '-A'], { cwd: projectPath, encoding: 'utf8', timeout: 60_000 });
+    const addRes = await __mcpRunProcessAsync('git', ['add', '-A'], { cwd: projectPath, timeout: 60_000 });
     if (addRes.status !== 0) throw new Error('git add -A failed: ' + (addRes.stderr || addRes.stdout || '').trim());
   }
-  const commitRes = spawnSync('git', ['commit', '-m', message], { cwd: projectPath, encoding: 'utf8', timeout: 60_000 });
+  const commitRes = await __mcpRunProcessAsync('git', ['commit', '-m', message], { cwd: projectPath, timeout: 60_000 });
   if (commitRes.status !== 0) {
     throw new Error('git commit failed: ' + (commitRes.stderr || commitRes.stdout || '').trim());
   }
@@ -207,13 +340,26 @@ const HANDLER_MAP = {
   const srcPath = resolveSafePath(args.source_path);
   const destPath = resolveSafePath(args.destination_path);
   const overwrite = Boolean(args.overwrite);
-  if (config.allowedRoots.some((r) => path.resolve(r) === path.resolve(srcPath))) {
+  const normPath = (p) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const isAllowedRoot = (p) => config.allowedRoots.some((r) => normPath(r) === normPath(p));
+  const isSameOrInside = (parent, child) => {
+    const np = normPath(parent).replace(/[\\\\/]+$/, '');
+    const nc = normPath(child).replace(/[\\\\/]+$/, '');
+    return nc === np || nc.startsWith(np + path.sep);
+  };
+  if (isAllowedRoot(srcPath)) {
     throw new Error('Refusing to move an allowed root itself: ' + srcPath);
   }
   if (!fs.existsSync(srcPath)) throw new Error('Source path not found: ' + srcPath);
+  if (isSameOrInside(srcPath, destPath)) {
+    throw new Error('Refusing to move a path into itself: ' + destPath);
+  }
   if (fs.existsSync(destPath)) {
     if (!overwrite) throw new Error('Destination already exists (set overwrite=true to replace): ' + destPath);
-    if (config.allowedRoots.some((r) => path.resolve(r) === path.resolve(destPath))) {
+    if (isAllowedRoot(destPath)) {
       throw new Error('Refusing to overwrite an allowed root itself: ' + destPath);
     }
     fs.rmSync(destPath, { recursive: true, force: true });
@@ -236,9 +382,27 @@ const HANDLER_MAP = {
   const srcPath = resolveSafePath(args.source_path);
   const destPath = resolveSafePath(args.destination_path);
   const overwrite = Boolean(args.overwrite);
+  const normPath = (p) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const isAllowedRoot = (p) => config.allowedRoots.some((r) => normPath(r) === normPath(p));
+  const isSameOrInside = (parent, child) => {
+    const np = normPath(parent).replace(/[\\\\/]+$/, '');
+    const nc = normPath(child).replace(/[\\\\/]+$/, '');
+    return nc === np || nc.startsWith(np + path.sep);
+  };
   const stat = fs.statSync(srcPath);
-  if (fs.existsSync(destPath) && !overwrite) {
-    throw new Error('Destination already exists (set overwrite=true to replace): ' + destPath);
+  if (stat.isDirectory() && isSameOrInside(srcPath, destPath)) {
+    throw new Error('Refusing to copy a directory into itself: ' + destPath);
+  }
+  if (fs.existsSync(destPath)) {
+    if (!overwrite) {
+      throw new Error('Destination already exists (set overwrite=true to replace): ' + destPath);
+    }
+    if (isAllowedRoot(destPath)) {
+      throw new Error('Refusing to overwrite an allowed root itself: ' + destPath);
+    }
   }
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   fs.cpSync(srcPath, destPath, { recursive: true, force: overwrite, errorOnExist: !overwrite });
@@ -302,8 +466,8 @@ const HANDLER_MAP = {
 
   git_log: `async function toolGitLog(args) {
   const projectPath = resolveSafePath(args.project_path);
-  const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 100);
-  const { spawnSync } = await import('node:child_process');
+  const parsedLimit = Number(args.limit ?? 20);
+  const limit = Math.min(Math.max(Number.isFinite(parsedLimit) ? Math.trunc(parsedLimit) : 20, 1), 100);
   const gitArgs = ['log', '-n', String(limit), '--pretty=format:%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e'];
   if (args.include_stats) gitArgs.push('--shortstat');
   if (args.branch && String(args.branch).trim()) {
@@ -314,7 +478,7 @@ const HANDLER_MAP = {
   if (args.file_path && String(args.file_path).trim()) {
     gitArgs.push('--', String(args.file_path).trim());
   }
-  const r = spawnSync('git', gitArgs, { cwd: projectPath, encoding: 'utf8', timeout: 30_000 });
+  const r = await __mcpRunProcessAsync('git', gitArgs, { cwd: projectPath, timeout: 30_000 });
   if (r.status !== 0) throw new Error('git log failed: ' + (r.stderr || r.stdout || '').trim());
   const commits = [];
   const rawRecords = (r.stdout || '').split('\\x1e');
@@ -343,14 +507,13 @@ const HANDLER_MAP = {
   git_branch: `async function toolGitBranch(args) {
   const projectPath = resolveSafePath(args.project_path);
   const action = String(args.action ?? 'list').trim().toLowerCase();
-  const { spawnSync } = await import('node:child_process');
-  const runGit = (gitArgs) => {
-    const r = spawnSync('git', gitArgs, { cwd: projectPath, encoding: 'utf8', timeout: 30_000 });
+  const runGit = async (gitArgs) => {
+    const r = await __mcpRunProcessAsync('git', gitArgs, { cwd: projectPath, timeout: 30_000 });
     if (r.status !== 0) throw new Error('git ' + gitArgs[0] + ' failed: ' + (r.stderr || r.stdout || '').trim());
     return (r.stdout || '').trim();
   };
   if (action === 'list') {
-    const out = runGit(['branch', '--format=%(HEAD)|%(refname:short)|%(objectname:short)|%(subject)']);
+    const out = await runGit(['branch', '--format=%(HEAD)|%(refname:short)|%(objectname:short)|%(subject)']);
     const branches = out
       .split(/\\r?\\n/)
       .filter(Boolean)
@@ -369,15 +532,15 @@ const HANDLER_MAP = {
       if (sp.startsWith('-')) throw new Error('Invalid start_point');
       gitArgs.push(sp);
     }
-    const output = runGit(gitArgs);
+    const output = await runGit(gitArgs);
     return okJson({ projectPath, action, branch: name, output });
   }
   if (action === 'checkout') {
-    const output = runGit(['checkout', name]);
+    const output = await runGit(['checkout', name]);
     return okJson({ projectPath, action, branch: name, output });
   }
   if (action === 'delete') {
-    const output = runGit(['branch', '-d', name]);
+    const output = await runGit(['branch', '-d', name]);
     return okJson({ projectPath, action, branch: name, output });
   }
   throw new Error('Unsupported action: ' + action + ' (use list, create, checkout, or delete)');
@@ -475,9 +638,7 @@ const HANDLER_MAP = {
     '  @{ width = $b.Width; height = $b.Height; processName = "PrimaryScreen"; windowTitle = "PrimaryScreen" } | ConvertTo-Json -Compress',
     '}',
   ].join('\\n');
-  const { spawnSync } = await import('node:child_process');
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-    encoding: 'utf8',
+  const r = await __mcpRunProcessAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
     timeout: 30_000,
     env: { ...process.env, MCP_CAP_OUT: outPath, MCP_CAP_PROC: procFilter, MCP_CAP_TITLE: titleFilter },
   });
@@ -510,7 +671,6 @@ const HANDLER_MAP = {
     sock.once('error', () => done(false));
   });
   const processes = [];
-  const { spawnSync } = await import('node:child_process');
   if (process.platform === 'win32') {
     const ps = [
       '$p = [int]$env:MCP_CHK_PORT',
@@ -522,8 +682,7 @@ const HANDLER_MAP = {
       '}',
       '@($out) | ConvertTo-Json -Compress',
     ].join('; ');
-    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-      encoding: 'utf8',
+    const r = await __mcpRunProcessAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], {
       timeout: 10_000,
       env: { ...process.env, MCP_CHK_PORT: String(port) },
     });
@@ -539,8 +698,7 @@ const HANDLER_MAP = {
       }
     }
   } else {
-    const r = spawnSync('lsof', ['-iTCP:' + port, '-sTCP:LISTEN', '-n', '-P', '-F', 'pc'], {
-      encoding: 'utf8',
+    const r = await __mcpRunProcessAsync('lsof', ['-iTCP:' + port, '-sTCP:LISTEN', '-n', '-P', '-F', 'pc'], {
       timeout: 10_000,
     });
     if (r.status === 0 && r.stdout) {
@@ -605,9 +763,7 @@ const HANDLER_MAP = {
     '@($results) | ConvertTo-Json -Compress',
   ].join('\\n');
 
-  const { spawnSync } = await import('node:child_process');
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-    encoding: 'utf8',
+  const r = await __mcpRunProcessAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
     timeout: 15_000,
     env: {
       ...process.env,
@@ -626,12 +782,8 @@ const HANDLER_MAP = {
     const parsed = JSON.parse(raw);
     targets = Array.isArray(parsed) ? parsed : [parsed];
   }
-  targets = targets.filter((t) => {
-    if (!t || !t.pid) return false;
-    const n = String(t.name || '').toLowerCase();
-    return !(Number(t.pid) <= 4 || protectedNames.has(n));
-  });
-  const stoppedCount = targets.filter((t) => t.action === 'stopped').length;
+  targets = targets.filter((t) => Boolean(t && t.pid && Number(t.pid) > 4));
+  const stoppedCount = targets.filter((t) => t.action === 'stopped' && !protectedNames.has(String(t.name || '').toLowerCase())).length;
   return okJson({
     port,
     dryRun,
@@ -646,17 +798,22 @@ const HANDLER_MAP = {
   const rootDir = resolveSafePath(args.path);
   const pattern = String(args.pattern ?? '').trim();
   if (!pattern) throw new Error('pattern is required (e.g. "*.cs" or "*ViewModel*")');
+  if (pattern.length > 256) throw new Error('pattern exceeds maximum length (256)');
   const stat = fs.statSync(rootDir);
   if (!stat.isDirectory()) throw new Error('Not a directory: ' + rootDir);
   const kind = String(args.type ?? 'all').toLowerCase();
   const caseSensitive = Boolean(args.case_sensitive);
   const includeHidden = Boolean(args.include_hidden);
-  const maxDepth = Math.min(Math.max(Number(args.max_depth ?? 8), 1), 20);
-  const maxResults = Math.min(Math.max(Number(args.max_results ?? 200), 1), 1000);
+  const parsedDepth = Number(args.max_depth ?? 8);
+  const maxDepth = Math.min(Math.max(Number.isFinite(parsedDepth) ? Math.trunc(parsedDepth) : 8, 1), 20);
+  const parsedResults = Number(args.max_results ?? 200);
+  const maxResults = Math.min(Math.max(Number.isFinite(parsedResults) ? Math.trunc(parsedResults) : 200, 1), 1000);
   const skipDirs = new Set(['.git', 'node_modules', 'bin', 'obj', '.vs', 'dist']);
 
-  const normalizedPattern = pattern.replace(/\\\\/g, '/');
+  const normalizedPattern = pattern.replace(/\\\\/g, '/').replace(/\\*{3,}/g, '**');
   const matchRelPath = normalizedPattern.includes('/');
+  const wildcardGroups = (normalizedPattern.match(/\\*+/g) || []).length;
+  if (wildcardGroups > 8) throw new Error('pattern has too many wildcards (max 8)');
   const globToRegex = (glob) => {
     let re = '^';
     for (let i = 0; i < glob.length; i++) {
@@ -741,8 +898,7 @@ const HANDLER_MAP = {
   gitArgs.push(remote);
   if (branch) gitArgs.push(branch);
 
-  const { spawnSync } = await import('node:child_process');
-  const r = spawnSync('git', gitArgs, { cwd: projectPath, encoding: 'utf8', timeout: 120_000 });
+  const r = await __mcpRunProcessAsync('git', gitArgs, { cwd: projectPath, timeout: 120_000 });
   const combined = ((r.stdout || '') + '\\n' + (r.stderr || '')).trim();
   if (r.status !== 0) {
     throw new Error('git pull failed: ' + (combined || 'exit ' + r.status));
@@ -782,8 +938,7 @@ const HANDLER_MAP = {
     mode = 'branch';
   }
 
-  const { spawnSync } = await import('node:child_process');
-  const r = spawnSync('git', gitArgs, { cwd: projectPath, encoding: 'utf8', timeout: 120_000 });
+  const r = await __mcpRunProcessAsync('git', gitArgs, { cwd: projectPath, timeout: 120_000 });
   const combined = ((r.stdout || '') + '\\n' + (r.stderr || '')).trim();
   if (r.status !== 0) {
     throw new Error('git push failed: ' + (combined || 'exit ' + r.status));
@@ -796,7 +951,8 @@ const HANDLER_MAP = {
     throw new Error('get_active_windows is only supported on Windows');
   }
   const filter = String(args.filter ?? '').trim();
-  const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 200);
+  const parsedLimit = Number(args.limit ?? 50);
+  const limit = Math.min(Math.max(Number.isFinite(parsedLimit) ? Math.trunc(parsedLimit) : 50, 1), 200);
   const psScript = [
     '$ErrorActionPreference = "Stop"',
     'Add-Type @"',
@@ -826,9 +982,7 @@ const HANDLER_MAP = {
     '}',
     '@($list) | ConvertTo-Json -Compress',
   ].join('\\n');
-  const { spawnSync } = await import('node:child_process');
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-    encoding: 'utf8',
+  const r = await __mcpRunProcessAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
     timeout: 15_000,
     env: { ...process.env, MCP_WIN_FILTER: filter, MCP_WIN_LIMIT: String(limit) },
   });
@@ -894,9 +1048,7 @@ const HANDLER_MAP = {
     '  if ($stream) { $stream.Dispose() }',
     '}',
   ].join('\\n');
-  const { spawnSync } = await import('node:child_process');
-  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-    encoding: 'utf8',
+  const r = await __mcpRunProcessAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
     timeout: 45_000,
     env: { ...process.env, MCP_OCR_PATH: filePath, MCP_OCR_LANG: langTag },
   });
@@ -911,8 +1063,11 @@ const HANDLER_MAP = {
   fetch_url: `async function toolFetchUrl(args) {
   const url = String(args.url ?? '').trim();
   if (!/^https?:\\/\\//i.test(url)) throw new Error('Only http:// and https:// URLs are allowed');
-  const maxChars = Math.min(Math.max(Number(args.max_chars ?? 30000), 1000), 100000);
-  const timeoutMs = Math.min(Math.max(Number(args.timeout_ms ?? 20000), 1000), 60000);
+  const parsedMaxChars = Number(args.max_chars ?? 30000);
+  const maxChars = Math.min(Math.max(Number.isFinite(parsedMaxChars) ? Math.trunc(parsedMaxChars) : 30000, 1000), 100000);
+  const parsedTimeout = Number(args.timeout_ms ?? 20000);
+  const timeoutMs = Math.min(Math.max(Number.isFinite(parsedTimeout) ? Math.trunc(parsedTimeout) : 20000, 1000), 60000);
+  const maxRawBytes = 5 * 1024 * 1024;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -926,18 +1081,43 @@ const HANDLER_MAP = {
     });
     if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
     const contentType = res.headers.get('content-type') || '';
-    const raw = await res.text();
+    const chunks = [];
+    let keptBytes = 0;
+    let byteTruncated = false;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (keptBytes + value.byteLength > maxRawBytes) {
+            const remain = maxRawBytes - keptBytes;
+            if (remain > 0) {
+              chunks.push(Buffer.from(value.buffer, value.byteOffset, remain));
+              keptBytes += remain;
+            }
+            byteTruncated = true;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          keptBytes += value.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const raw = new TextDecoder('utf-8', { fatal: false }).decode(Buffer.concat(chunks, keptBytes));
 
     const decodeEntities = (s) =>
-      s
-        .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-        .replace(/&#([0-9]+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/&amp;/gi, '&')
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .replace(/&quot;/gi, '"')
-        .replace(/&#39;|&apos;/gi, "'");
+      s.replace(/&#x([0-9a-f]+);|&#([0-9]+);|&(nbsp|amp|lt|gt|quot|apos);/gi, (m, hex, dec, named) => {
+        if (hex || dec) {
+          const cp = parseInt(hex || dec, hex ? 16 : 10);
+          return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+        }
+        const map = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+        return map[named.toLowerCase()] ?? m;
+      });
 
     let title = '';
     let markdown = raw;
@@ -955,17 +1135,17 @@ const HANDLER_MAP = {
       if (mainMatch) html = mainMatch[2];
 
       html = html
-        .replace(/<pre[^>]*>\\s*<code[^>]*>([\\s\\S]*?)<\\/code>\\s*<\\/pre>/gi, (_, c) => '\\n\\n' + fence + '\\n' + decodeEntities(c.replace(/<[^>]+>/g, '')) + '\\n' + fence + '\\n\\n')
-        .replace(/<code[^>]*>([\\s\\S]*?)<\\/code>/gi, (_, c) => bt + decodeEntities(c.replace(/<[^>]+>/g, '').trim()) + bt)
-        .replace(/<h([1-6])[^>]*>([\\s\\S]*?)<\\/h\\1>/gi, (_, lvl, txt) => '\\n\\n' + '#'.repeat(Number(lvl)) + ' ' + decodeEntities(txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim()) + '\\n\\n')
+        .replace(/<pre[^>]*>\\s*<code[^>]*>([\\s\\S]*?)<\\/code>\\s*<\\/pre>/gi, (_, c) => '\\n\\n' + fence + '\\n' + c.replace(/<[^>]+>/g, '') + '\\n' + fence + '\\n\\n')
+        .replace(/<code[^>]*>([\\s\\S]*?)<\\/code>/gi, (_, c) => bt + c.replace(/<[^>]+>/g, '').trim() + bt)
+        .replace(/<h([1-6])[^>]*>([\\s\\S]*?)<\\/h\\1>/gi, (_, lvl, txt) => '\\n\\n' + '#'.repeat(Number(lvl)) + ' ' + txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim() + '\\n\\n')
         .replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\\s\\S]*?)<\\/a>/gi, (_, href, txt) => {
-          const label = decodeEntities(txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim());
+          const label = txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim();
           return label ? '[' + label + '](' + href + ')' : href;
         })
-        .replace(/<li[^>]*>([\\s\\S]*?)<\\/li>/gi, (_, txt) => '\\n- ' + decodeEntities(txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim()))
-        .replace(/<blockquote[^>]*>([\\s\\S]*?)<\\/blockquote>/gi, (_, txt) => '\\n> ' + decodeEntities(txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim()) + '\\n')
-        .replace(/<(strong|b)[^>]*>([\\s\\S]*?)<\\/\\1>/gi, (_, _t, txt) => '**' + decodeEntities(txt.replace(/<[^>]+>/g, '').trim()) + '**')
-        .replace(/<(em|i)[^>]*>([\\s\\S]*?)<\\/\\1>/gi, (_, _t, txt) => '*' + decodeEntities(txt.replace(/<[^>]+>/g, '').trim()) + '*')
+        .replace(/<li[^>]*>([\\s\\S]*?)<\\/li>/gi, (_, txt) => '\\n- ' + txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim())
+        .replace(/<blockquote[^>]*>([\\s\\S]*?)<\\/blockquote>/gi, (_, txt) => '\\n> ' + txt.replace(/<[^>]+>/g, '').replace(/\\s+/g, ' ').trim() + '\\n')
+        .replace(/<(strong|b)[^>]*>([\\s\\S]*?)<\\/\\1>/gi, (_, _t, txt) => '**' + txt.replace(/<[^>]+>/g, '').trim() + '**')
+        .replace(/<(em|i)[^>]*>([\\s\\S]*?)<\\/\\1>/gi, (_, _t, txt) => '*' + txt.replace(/<[^>]+>/g, '').trim() + '*')
         .replace(/<br\\s*\\/?>/gi, '\\n')
         .replace(/<hr\\s*\\/?>/gi, '\\n\\n---\\n\\n')
         .replace(/<\\/(p|div|section|header|footer|tr|ul|ol|table)>/gi, '\\n\\n')
@@ -978,14 +1158,14 @@ const HANDLER_MAP = {
         .trim();
     }
 
-    const truncated = markdown.length > maxChars;
+    const truncated = byteTruncated || markdown.length > maxChars;
     return okJson({
       url: res.url,
       status: res.status,
       contentType,
       title,
       truncated,
-      markdown: truncated ? markdown.slice(0, maxChars) : markdown,
+      markdown: markdown.length > maxChars ? markdown.slice(0, maxChars) : markdown,
     });
   } finally {
     clearTimeout(timer);
@@ -1005,9 +1185,9 @@ const HANDLER_MAP = {
   const sensitiveRe = /(TOKEN|SECRET|PASSWORD|PASSWD|PASS|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH|CREDENTIAL|COOKIE|SESSION|CERT|SIGNING|JWT|BEARER|DATABASE_URL|CONNECTION_STRING)/i;
 
   const maskValue = (val) => {
-    const s = String(val ?? '');
-    if (s.length <= 8) return '***';
-    return s.slice(0, 3) + '******' + s.slice(-3);
+    const s = String(val ?? '').trim();
+    if (s.length < 12) return '****';
+    return '****' + s.slice(-4);
   };
 
   const pairs = [];
@@ -1430,9 +1610,76 @@ const stripBlock = (src, startMarker, endMarker) => {
 let updated = stripBlock(originalSrc, H_START, H_END);
 updated = stripBlock(updated, E_START, E_END);
 
+const PROCESS_TOOLS = new Set([
+  'zip_directory',
+  'unzip_file',
+  'git_commit',
+  'git_log',
+  'git_branch',
+  'capture_window',
+  'check_port',
+  'kill_process_on_port',
+  'git_pull',
+  'git_push',
+  'get_active_windows',
+  'ocr_image',
+]);
+
+const PROCESS_HELPER = `async function __mcpRunProcessAsync(cmd, args, opts = {}) {
+  const { spawn } = await import('node:child_process');
+  return await new Promise((resolve, reject) => {
+    const timeoutMs = Number.isFinite(opts.timeout) && opts.timeout > 0 ? opts.timeout : 60_000;
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const maxCap = 4 * 1024 * 1024;
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const finish = (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch {}
+      finish(null, {
+        status: -1,
+        stdout,
+        stderr: (stderr ? stderr + '\\n' : '') + 'Process timed out after ' + timeoutMs + 'ms',
+        timedOut: true,
+      });
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < maxCap) stdout += chunk.slice(0, maxCap - stdout.length);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < maxCap) stderr += chunk.slice(0, maxCap - stderr.length);
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => finish(null, { status: code ?? -1, stdout, stderr, timedOut }));
+  });
+}`;
+
 if (requested.length > 0) {
+  const handlerParts = [];
+  if (requested.some((t) => PROCESS_TOOLS.has(t))) {
+    handlerParts.push(PROCESS_HELPER);
+  }
+  for (const t of requested) {
+    handlerParts.push(HANDLER_MAP[t]);
+  }
   const handlersBlock = toEol(
-    `${H_START}\n${requested.map((t) => HANDLER_MAP[t]).join('\n\n')}\n${H_END}\n`
+    `${H_START}\n${handlerParts.join('\n\n')}\n${H_END}\n`
   );
   const entriesBlock = toEol(
     `${E_START}\n${requested.map((t) => ENTRY_MAP[t]).join('\n\n')}\n${E_END}\n`

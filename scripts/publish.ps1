@@ -1,5 +1,6 @@
 param(
     [switch]$SelfContained,
+    [switch]$CleanAll,
     [string]$OutputDir = "dist\win-x64"
 )
 
@@ -13,7 +14,12 @@ $selfContainedFlag = if ($SelfContained.IsPresent) { "true" } else { "false" }
 Write-Host "Publishing MCPilotUI (win-x64, SelfContained=$selfContainedFlag) to $resolvedOut ..."
 
 if (Test-Path $resolvedOut) {
-    Remove-Item -LiteralPath $resolvedOut -Recurse -Force
+    if ($CleanAll.IsPresent) {
+        Remove-Item -LiteralPath $resolvedOut -Recurse -Force
+    } else {
+        # Pertahankan folder data\ lokal (settings.json, tools portable, kredensial) bila ada.
+        Get-ChildItem -LiteralPath $resolvedOut -Force | Where-Object { $_.Name -ne "data" } | Remove-Item -Recurse -Force
+    }
 }
 New-Item -ItemType Directory -Path $resolvedOut -Force | Out-Null
 

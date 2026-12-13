@@ -39,6 +39,44 @@ public static class CloudflareService
     public static IEnumerable<string> OriginCertArgsList() =>
         File.Exists(CertPath) ? new[] { "--origincert", CertPath } : Array.Empty<string>();
 
+    /// <summary>
+    /// Membersihkan input domain/URL menjadi hostname murni tanpa skema http(s):// maupun path/slash.
+    /// Mencegah URL cacat seperti "https://http://mcp.example.com".
+    /// </summary>
+    public static string NormalizeDomain(string? raw)
+    {
+        var text = (raw ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        // Hapus skema http(s):// berulang sebelum Uri.TryCreate agar input
+        // ganda seperti "https://http://mcp.example.test" tidak dibaca sebagai Host="http".
+        while (text.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+               text.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            text = text.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                ? text["https://".Length..]
+                : text["http://".Length..];
+            text = text.TrimStart();
+        }
+
+        if (Uri.TryCreate("https://" + text, UriKind.Absolute, out var uri) &&
+            !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            return uri.Host.Trim().TrimEnd('.');
+        }
+
+        var slashIdx = text.IndexOfAny(['/', '?', '#']);
+        if (slashIdx >= 0)
+        {
+            text = text[..slashIdx];
+        }
+
+        return text.Trim().TrimEnd('.');
+    }
+
     /// <summary>Mengekstrak UUID tunnel dari keluaran CLI cloudflared.</summary>
     public static string? ParseTunnelId(string? output)
     {
@@ -135,7 +173,8 @@ public static class CloudflareService
         Directory.CreateDirectory(PortableDir);
         var fullCreds = Path.GetFullPath(credsPath);
         var fullPortable = Path.GetFullPath(PortableDir);
-        if (fullCreds.StartsWith(fullPortable, StringComparison.OrdinalIgnoreCase))
+        var portablePrefix = Path.TrimEndingDirectorySeparator(fullPortable) + Path.DirectorySeparatorChar;
+        if (fullCreds.StartsWith(portablePrefix, StringComparison.OrdinalIgnoreCase))
         {
             return credsPath;
         }
@@ -517,6 +556,33 @@ public static class CloudflareService
     }
 
     /// <summary>
+    /// Menentukan apakah cert.pem dari folder profil default perlu disalin ke folder portable
+    /// setelah `cloudflared tunnel login` selesai sukses (mendukung login baru maupun re-login).
+    /// </summary>
+    public static bool ShouldCopyDefaultCertToPortable(
+        bool portableExists,
+        DateTime portableWriteUtc,
+        bool defaultExists,
+        DateTime defaultWriteUtc,
+        DateTime loginStartedUtc)
+    {
+        if (!defaultExists)
+        {
+            return false;
+        }
+
+        if (!portableExists)
+        {
+            return true;
+        }
+
+        // Saat re-login: salin cert baru bila folder profil default baru saja
+        // diperbarui selama sesi login ini dan lebih baru dari cert portable.
+        var threshold = loginStartedUtc.AddSeconds(-2);
+        return defaultWriteUtc >= threshold && defaultWriteUtc >= portableWriteUtc;
+    }
+
+    /// <summary>
     /// Menjalankan `cloudflared tunnel login` di browser pengguna lalu memastikan cert.pem
     /// berada di folder portable data\cloudflared\cert.pem.
     /// </summary>
@@ -527,10 +593,10 @@ public static class CloudflareService
         log("Opening browser for manual Cloudflare login...");
         log("Certificate will be stored in data\\cloudflared\\cert.pem.");
 
-        var loginArgs = ConfigArgsList().Concat(new[] { "tunnel", "login" });
+        var startedAtUtc = DateTime.UtcNow;
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             cloudflared,
-            loginArgs,
+            new[] { "tunnel", "login" },
             PortableDir,
             log,
             timeoutSeconds: 600);
@@ -543,14 +609,21 @@ public static class CloudflareService
             return (false, $"Login did not finish (exit {exit}). cert.pem was not created. Output: {output.Trim()}");
         }
 
-        // Jika cloudflared menulis cert.pem ke folder profil default, salin ke folder portable
+        // Jika cloudflared menulis cert.pem ke folder profil default (baik login pertama
+        // maupun re-login saat cert.pem lama masih ada), salin ke folder portable.
         var defaultCert = Path.Combine(SystemDefaultCloudflaredDir, "cert.pem");
-        if (File.Exists(defaultCert) && !File.Exists(CertPath))
+        var defaultExists = File.Exists(defaultCert);
+        var portableExists = File.Exists(CertPath);
+        var defaultWriteUtc = defaultExists ? File.GetLastWriteTimeUtc(defaultCert) : DateTime.MinValue;
+        var portableWriteUtc = portableExists ? File.GetLastWriteTimeUtc(CertPath) : DateTime.MinValue;
+        if (ShouldCopyDefaultCertToPortable(portableExists, portableWriteUtc, defaultExists, defaultWriteUtc, startedAtUtc))
         {
             try
             {
                 File.Copy(defaultCert, CertPath, overwrite: true);
-                log("Copied cert.pem into portable folder data\\cloudflared\\cert.pem.");
+                log(portableExists
+                    ? "Updated cert.pem in portable folder data\\cloudflared\\cert.pem."
+                    : "Copied cert.pem into portable folder data\\cloudflared\\cert.pem.");
             }
             catch (Exception ex)
             {

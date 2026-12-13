@@ -28,14 +28,11 @@ public static class FrpService
     public static string FrpDir => PortablePaths.FrpDir;
     public static string ConfigPath => PortablePaths.FrpcConfigPath;
 
-    /// <summary>URL publik frp default (contoh subdomain).</summary>
-    public static string DefaultPublicUrl(string subdomain) => $"https://{subdomain}.example.com";
-
-    /// <summary>Returns the configured public URL, or derives it from the subdomain when empty.
-    /// A user-configured URL is never overwritten.</summary>
-    public static string ResolvePublicUrl(string? publicUrl, string subdomain) =>
+    /// <summary>Returns the trimmed configured public URL, or an empty string when not configured.
+    /// Users configure their own frp public URL in Settings > Tunnel.</summary>
+    public static string ResolvePublicUrl(string? publicUrl, string? subdomain = null) =>
         string.IsNullOrWhiteSpace(publicUrl)
-            ? DefaultPublicUrl((subdomain ?? string.Empty).Trim())
+            ? string.Empty
             : publicUrl.Trim();
 
     /// <summary>Menulis data\frp\frpc.toml. Token tidak pernah di-log oleh pemanggil.</summary>
@@ -73,7 +70,7 @@ public static class FrpService
         sb.AppendLine("# TLS on by default since frp 0.50; frps forces it (transport.tls.force = true).");
         sb.AppendLine("transport.tls.enable = true");
         sb.AppendLine();
-        sb.AppendLine("# MCP - https://" + EscapeTomlString(safeSubdomain) + ".example.com");
+        sb.AppendLine("# MCP HTTP proxy (subdomain: " + EscapeTomlString(safeSubdomain) + ")");
         sb.AppendLine("[[proxies]]");
         sb.AppendLine("name = \"" + EscapeTomlString(proxyName) + "\"");
         sb.AppendLine("type = \"http\"");

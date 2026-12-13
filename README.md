@@ -36,6 +36,10 @@ Built with <strong>.NET 10</strong> + <strong>Avalonia UI 12</strong> &middot; Z
   <a href="https://botsec.dev"><img src="https://badges.botsec.dev/badge/Website-58a6ff?logo=googlechrome&amp;logoColor=white" alt="Website" /></a>
 </p>
 
+<br />
+
+<img src="docs/screenshots/control.png" alt="MCPilotUI Control Center" width="900" />
+
 </div>
 
 ---
@@ -55,7 +59,7 @@ Pick one of 4 modes in Control / Settings > Tunnel. All modes forward the same l
 | **Both** | yes | yes | Both URLs are active |
 | **Fallback** | yes | yes | Hot standby: both run together, only the primary URL is active. The app health-checks both public URLs every 5 seconds; if the primary fails 3x in a row (~15s) the active URL switches to the backup instantly (log + toast, no process restart) — but only if the backup is healthy, otherwise it stays on the primary — and switches back after the primary recovers 3x in a row. If the primary process already exited and the backup is healthy, the switch is instant. Default primary is Cloudflare, frp is the backup — swap it in Settings > Tunnel. |
 
-frp setup: enter the frps server address/port, subdomain, public URL, and frp auth token in Settings > Tunnel (token is masked and never logged). `frpc.exe` is downloaded automatically to `data\frp` by the Setup Wizard, or an `frpc.exe` already on the system PATH is accepted. If the public URL is left empty it is derived from the subdomain. The frp server (droplet) must already run frps with `subdomainHost` matching your domain and TLS forced.
+frp setup: enter your self-hosted `frps` server address/port, subdomain, public URL, and auth token in Settings > Tunnel (token is masked and never logged). `frpc.exe` is downloaded automatically to `data\frp` by the Setup Wizard, or an `frpc.exe` already on the system PATH is accepted. Your `frps` server should have `subdomainHost` matching your domain and `transport.tls.force = true` configured.
 
 v1.1.0 also fixes the review findings: clean shutdown of MCP/tunnel/frp processes on exit (no orphans holding port 8787), fallback failover when one tunnel dies, Setup tool list refresh after download, mode-aware Start All, tunnel mode auto-save, frp config escaping, and SHA-256 verification for self-updates. Round 3 adds: update swap rollback safety, verified tool downloads (frp zip SHA-256), thread-safe process management, mode-aware status bar/tray/OpenHealth with Copy Active URL, IsBusy-guarded individual Start/Stop, stale fallback probe discard, atomic settings save, and ArgumentList process calls. Round 4 fixes the Named Tunnel 503: the app now starts cloudflared with `--config data\cloudflared\config.yml`, so the portable ingress rules are actually used. Round 5 fixes: the correct frp checksum URL (`frp_sha256_checksums.txt`, fresh frpc downloads work again), `--credentials-file` with the resolved full path for Named Tunnels, IsBusy-locked individual Start/Stop, bounded Quick Tunnel warm-up (~30s) before fallback, a split self-update flow (download + verify, stop children, then schedule the swap), atomic process starts, and tray/pipe cleanup on every shutdown path. Round 6 fixes: `--credentials-file` after `tunnel run` with the Named Tunnel working directory `data\cloudflared`, a 3-second timeout on public health body reads so a stalled probe cannot freeze failover, zip cleanup when the frpc checksum is cancelled or extraction fails, and single-quote-tolerant credentials-path parsing. Round 7 fixes: cancelling a portable tool download now reports "Download cancelled." instead of "setup failed" (or a false success for the optional frpc download).
 
@@ -65,13 +69,13 @@ Redesigned with a **Zed.dev-inspired Top Tab Bar**, strict **GitHub Dark** color
 
 ## Screenshots
 
-Place real UI screenshots under `docs/screenshots/` to populate this gallery:
-
 | Control Center (`Control` + Live Log Dock) | Guided 5-Step Setup (`Setup` Stepper) |
 | :---: | :---: |
-| `docs/screenshots/control.png` | `docs/screenshots/setup.png` |
-| **MCP Server Tools (`Tools`)** | **Modular 4-Tab Settings (`Settings`)** |
-| `docs/screenshots/tools.png` | `docs/screenshots/settings.png` |
+| <img src="docs/screenshots/control.png" alt="Control Center and Live Log Dock" /> | <img src="docs/screenshots/setup.png" alt="Guided 5-Step Setup Wizard" /> |
+| **MCP Server Tools (`Tools` — 15 Default + 22 Optional)** | **Tunnel & Paths (`Settings` — Cloudflare + frp)** |
+| <img src="docs/screenshots/tools.png" alt="MCP Server Tools" /> | <img src="docs/screenshots/settings.png" alt="Tunnel and Paths Settings" /> |
+| **Comment-Preserving `.env` Editor (`Settings` > `.env`)** | **Self-Update & Metadata (`About`)** |
+| <img src="docs/screenshots/settings-env.png" alt="MCP Server .env Editor" /> | <img src="docs/screenshots/about.png" alt="About and Self-Update" /> |
 
 ---
 
@@ -110,7 +114,7 @@ Place real UI screenshots under `docs/screenshots/` to populate this gallery:
 
 ## Portable Setup & Directory Layout
 
-Download either standalone `MCPilotUI.exe` or `MCPilotUI-v1.0.0-win-x64-portable.zip` (verified with `.sha256` / `SHA256SUMS.txt`), extract to any writable folder (including USB/external drives), and launch `MCPilotUI.exe`.
+Download either standalone `MCPilotUI.exe` or `MCPilotUI-v1.1.0-win-x64-portable.zip` (verified with `.sha256` / `SHA256SUMS.txt`), extract to any writable folder (including USB/external drives), and launch `MCPilotUI.exe`.
 
 ```text
 MCPilotUI/
@@ -164,7 +168,7 @@ MCPilotUI/
 │   ├── MCPilotUI.Core/              # Pure .NET 10 services, models, Cloudflare API & embedded .mjs patches
 │   └── MCPilotUI.App/               # Avalonia UI 12 MVVM desktop app, GitHub Dark theme, Tabler icons, IoskeleyMono
 ├── tests/
-│   └── MCPilotUI.Core.Tests/        # Offline xUnit verification suite
+│   └── MCPilotUI.Core.Tests/        # Offline xUnit verification suite (50 tests)
 ├── scripts/
 │   ├── publish.ps1                  # Self-contained single-file publish + SHA-256 generator
 │   ├── generate_assets.py           # Font & Tabler icon extractor

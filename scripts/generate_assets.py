@@ -1,7 +1,11 @@
-"""Generator aset lokal untuk MCPilotUI:
-1. Subset 4 weight font IoskeleyMono ke Assets/Fonts
-2. Membuat ikon aplikasi MCPilotUI (.png + multi-size .ico) bergaya GitHub Dark
-3. Mengekstrak ikon Tabler outline ke Styles/Icons.axaml
+"""Local asset generator for MCPilotUI:
+1. Subsets 4 IoskeleyMono font weights into Assets/Fonts
+2. Generates the MCPilotUI GitHub Dark application icon (.png + multi-size .ico)
+3. Extracts Tabler outline SVG icons into Styles/Icons.axaml
+
+Usage:
+  python scripts/generate_assets.py <font_dir> <tabler_outline_dir>
+  or set MCPILOT_FONT_SRC and MCPILOT_TABLER_SRC environment variables.
 """
 from __future__ import annotations
 
@@ -242,6 +246,11 @@ def generate_icons_axaml(tabler_dir: str) -> None:
 def main() -> None:
     font_dir = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_FONT_SRC
     tabler_dir = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_TABLER_SRC
+    if not font_dir or not tabler_dir:
+        raise SystemExit(
+            "Usage: python scripts/generate_assets.py <font_dir> <tabler_outline_dir> "
+            "(or set MCPILOT_FONT_SRC and MCPILOT_TABLER_SRC)."
+        )
     subset_fonts(font_dir)
     try:
         generate_app_icon()

@@ -19,38 +19,16 @@ public static class SettingsService
 
     public static AppSettings Load()
     {
-        try
+        lock (SaveGate)
         {
-            var path = PortablePaths.SettingsPath;
-            if (File.Exists(path))
+            var loaded = LoadRawUnlocked();
+            if (string.IsNullOrWhiteSpace(loaded.RepoPath))
             {
-                var json = File.ReadAllText(path);
-                var loaded = JsonSerializer.Deserialize<AppSettings>(json);
-                if (loaded is not null)
-                {
-                    if (string.IsNullOrWhiteSpace(loaded.RepoPath))
-                    {
-                        loaded.RepoPath = PortablePaths.DefaultRepoPath;
-                    }
-
-                    if (loaded.McpPort is < 1 or > 65535)
-                    {
-                        loaded.McpPort = 8787;
-                    }
-
-                    return loaded;
-                }
+                loaded.RepoPath = PortablePaths.DefaultRepoPath;
             }
-        }
-        catch
-        {
-            // File settings.json rusak: gunakan pengaturan bawaan portable.
-        }
 
-        return new AppSettings
-        {
-            RepoPath = PortablePaths.DefaultRepoPath,
-        };
+            return loaded;
+        }
     }
 
     public static void Save(AppSettings settings)
@@ -61,25 +39,113 @@ public static class SettingsService
         // settings.json behind.
         lock (SaveGate)
         {
-            var tempPath = PortablePaths.SettingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            SaveUnlocked(settings);
+        }
+    }
+
+    /// <summary>
+    /// Atomic read-modify-write for data\settings.json under SaveGate: loads the
+    /// latest persisted state from disk, applies <paramref name="mutate"/>, keeps
+    /// the portable default RepoPath empty on disk, and writes atomically.
+    /// Prevents concurrent writers (window bounds, log drawer, tools, settings)
+    /// from clobbering each other with stale in-memory snapshots.
+    /// </summary>
+    public static AppSettings Update(Action<AppSettings> mutate)
+    {
+        ArgumentNullException.ThrowIfNull(mutate);
+        PortablePaths.EnsureDataRoot();
+        lock (SaveGate)
+        {
+            var current = LoadRawUnlocked();
+            mutate(current);
+            if (string.Equals(
+                    PortablePaths.ResolveRepoPath(current.RepoPath),
+                    PortablePaths.DefaultRepoPath,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                current.RepoPath = string.Empty;
+            }
+
+            SaveUnlocked(current);
+            if (string.IsNullOrWhiteSpace(current.RepoPath))
+            {
+                current.RepoPath = PortablePaths.DefaultRepoPath;
+            }
+
+            return current;
+        }
+    }
+
+    private static AppSettings LoadRawUnlocked()
+    {
+        var path = PortablePaths.SettingsPath;
+        try
+        {
+            if (File.Exists(path))
+            {
+                var json = File.ReadAllText(path);
+                var loaded = JsonSerializer.Deserialize<AppSettings>(json);
+                if (loaded is not null)
+                {
+                    if (loaded.McpPort is < 1 or > 65535)
+                    {
+                        loaded.McpPort = 8787;
+                    }
+
+                    loaded.OptionalTools ??= new List<string>();
+                    return loaded;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // File settings.json rusak: cadangkan dulu agar Save() berikutnya
+            // tidak menghapus konfigurasi pengguna secara permanen.
+            TryBackupCorruptSettings(path);
+        }
+        catch
+        {
+            // File tidak terbaca: gunakan pengaturan bawaan portable.
+        }
+
+        return new AppSettings();
+    }
+
+    private static void TryBackupCorruptSettings(string settingsPath)
+    {
+        try
+        {
+            if (File.Exists(settingsPath))
+            {
+                File.Copy(settingsPath, settingsPath + ".corrupt.bak", overwrite: true);
+            }
+        }
+        catch
+        {
+            // Best-effort backup.
+        }
+    }
+
+    private static void SaveUnlocked(AppSettings settings)
+    {
+        var tempPath = PortablePaths.SettingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(settings, JsonOptions));
+            File.Move(tempPath, PortablePaths.SettingsPath, overwrite: true);
+        }
+        finally
+        {
             try
             {
-                File.WriteAllText(tempPath, JsonSerializer.Serialize(settings, JsonOptions));
-                File.Move(tempPath, PortablePaths.SettingsPath, overwrite: true);
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
             }
-            finally
+            catch
             {
-                try
-                {
-                    if (File.Exists(tempPath))
-                    {
-                        File.Delete(tempPath);
-                    }
-                }
-                catch
-                {
-                    // Best effort cleanup of the temp file.
-                }
+                // Best effort cleanup of the temp file.
             }
         }
     }
@@ -118,6 +184,13 @@ public static class EnvFile
 
     public static void Set(string envPath, string key, string value)
     {
+        var safeKey = (key ?? string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty).Trim();
+        var safeValue = (value ?? string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty);
+        if (string.IsNullOrWhiteSpace(safeKey))
+        {
+            throw new ArgumentException("Environment variable key cannot be empty.", nameof(key));
+        }
+
         var dir = Path.GetDirectoryName(envPath);
         if (!string.IsNullOrWhiteSpace(dir))
         {
@@ -138,9 +211,9 @@ public static class EnvFile
             }
 
             var parts = trimmed.Split('=', 2);
-            if (parts[0].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
+            if (parts[0].Trim().Equals(safeKey, StringComparison.OrdinalIgnoreCase))
             {
-                lines[i] = $"{key}={value}";
+                lines[i] = $"{safeKey}={safeValue}";
                 found = true;
                 break;
             }
@@ -148,10 +221,29 @@ public static class EnvFile
 
         if (!found)
         {
-            lines.Add($"{key}={value}");
+            lines.Add($"{safeKey}={safeValue}");
         }
 
-        File.WriteAllLines(envPath, lines);
+        var tempPath = envPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllLines(tempPath, lines);
+            File.Move(tempPath, envPath, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best effort cleanup of the temp file.
+            }
+        }
     }
 
     /// <summary>Memecah nilai ALLOWED_ROOTS berbasis koma dari .env menjadi daftar path bersih tanpa duplikat.</summary>

@@ -23,10 +23,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
           $tagVersion = $tag -replace '^v', ''
-          [xml]$csproj = Get-Content -LiteralPath 'src/MCPilotUI.App/MCPilotUI.App.csproj' -Encoding UTF8
-          $projVersion = ($csproj.Project.PropertyGroup.Version | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1).Trim()
-          if ($projVersion -ne $tagVersion) {
-            throw "Release tag '$tag' does not match <Version>$projVersion</Version> in src/MCPilotUI.App/MCPilotUI.App.csproj."
+          foreach ($proj in @('src/MCPilotUI.App/MCPilotUI.App.csproj', 'src/MCPilotUI.Core/MCPilotUI.Core.csproj')) {
+            [xml]$csproj = Get-Content -LiteralPath $proj -Encoding UTF8
+            $projVersion = ($csproj.Project.PropertyGroup.Version | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1).Trim()
+            if ($projVersion -ne $tagVersion) {
+              throw "Release tag '$tag' does not match <Version>$projVersion</Version> in $proj."
+            }
+            $asmVersion = ($csproj.Project.PropertyGroup.AssemblyVersion | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+            if ($asmVersion -and ($asmVersion.Trim() -ne "$tagVersion.0")) {
+              throw "Release tag '$tag' does not match <AssemblyVersion>$($asmVersion.Trim())</AssemblyVersion> in $proj."
+            }
           }
 
       - name: Extract and validate release notes from CHANGELOG.md

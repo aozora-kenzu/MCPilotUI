@@ -1,5 +1,7 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MCPilotUI.Core.Models;
 
 namespace MCPilotUI.Core.Services;
@@ -31,78 +33,44 @@ public sealed class PortableToolsService
     private const string GitHubApiBase = "https://api.github.com/repos/";
 
     private static string NodeZipUrl(string v) => $"https://nodejs.org/dist/v{v}/node-v{v}-win-x64.zip";
+    private static string NodeChecksumsUrl(string v) => $"https://nodejs.org/dist/v{v}/SHASUMS256.txt";
     private static string GitFallbackUrl(string file) => $"https://github.com/git-for-windows/git/releases/download/{FallbackGitTag}/{file}";
 
-    /// <summary>Mengecek status ketiga tool portable (Node.js, cloudflared, Git) di data\.</summary>
+    public static bool IsPortableGit64Asset(string assetName) =>
+        !string.IsNullOrWhiteSpace(assetName) &&
+        assetName.StartsWith("PortableGit-", StringComparison.OrdinalIgnoreCase) &&
+        assetName.EndsWith("-64-bit.7z.exe", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsCloudflaredWindowsAmd64Asset(string assetName) =>
+        string.Equals(assetName?.Trim(), "cloudflared-windows-amd64.exe", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Mengecek status keempat tool portable (Node.js, cloudflared, frpc, Git) di data\ secara paralel.</summary>
     public async Task<List<PrereqItem>> CheckAsync()
     {
-        var result = new List<PrereqItem>();
+        static async Task<PrereqItem> CheckOneAsync(string displayName, string? portableExe, string systemExe, string portableLabel, string missingDetail)
+        {
+            var portableVer = portableExe is not null
+                ? await ProcessRunner.GetVersionAsync(portableExe)
+                : null;
+            if (portableVer is not null)
+            {
+                return new PrereqItem(displayName, $"{portableVer} (portable: {portableLabel})", true);
+            }
 
-        var node = PortablePaths.HasPortableNode
-            ? await ProcessRunner.GetVersionAsync(PortablePaths.NodeExe)
-            : null;
-        if (node is not null)
-        {
-            result.Add(new PrereqItem("Node.js", $"{node} (portable: data\\node)", true));
-        }
-        else
-        {
-            var sys = await ProcessRunner.GetVersionAsync("node");
-            result.Add(new PrereqItem(
-                "Node.js",
-                sys is not null ? $"{sys} (system PATH - portable not downloaded yet)" : "Missing - click Download Missing Tools",
-                sys is not null));
-        }
-
-        var cf = PortablePaths.HasPortableCloudflared
-            ? await ProcessRunner.GetVersionAsync(PortablePaths.CloudflaredExe)
-            : null;
-        if (cf is not null)
-        {
-            result.Add(new PrereqItem("cloudflared", $"{cf} (portable: data\\cloudflared)", true));
-        }
-        else
-        {
-            var sys = await ProcessRunner.GetVersionAsync("cloudflared");
-            result.Add(new PrereqItem(
-                "cloudflared",
-                sys is not null ? $"{sys} (system PATH - portable not downloaded yet)" : "Missing - click Download Missing Tools",
-                sys is not null));
+            var sys = await ProcessRunner.GetVersionAsync(systemExe);
+            return new PrereqItem(
+                displayName,
+                sys is not null ? $"{sys} (system PATH - portable not downloaded yet)" : missingDetail,
+                sys is not null);
         }
 
-        var frpc = PortablePaths.HasPortableFrpc
-            ? await ProcessRunner.GetVersionAsync(PortablePaths.FrpcExe)
-            : null;
-        if (frpc is not null)
-        {
-            result.Add(new PrereqItem("frpc", $"{frpc} (portable: data\\frp)", true));
-        }
-        else
-        {
-            var sys = await ProcessRunner.GetVersionAsync("frpc");
-            result.Add(new PrereqItem(
-                "frpc",
-                sys is not null ? $"{sys} (system PATH - portable not downloaded yet)" : "Missing - click Download Missing Tools (optional, only for frp tunnel)",
-                sys is not null));
-        }
+        var items = await Task.WhenAll(
+            CheckOneAsync("Node.js", PortablePaths.HasPortableNode ? PortablePaths.NodeExe : null, "node", @"data\node", "Missing - click Download Missing Tools"),
+            CheckOneAsync("cloudflared", PortablePaths.HasPortableCloudflared ? PortablePaths.CloudflaredExe : null, "cloudflared", @"data\cloudflared", "Missing - click Download Missing Tools"),
+            CheckOneAsync("frpc", PortablePaths.HasPortableFrpc ? PortablePaths.FrpcExe : null, "frpc", @"data\frp", "Missing - click Download Missing Tools (optional, only for frp tunnel)"),
+            CheckOneAsync("Git", PortablePaths.GitExe, "git", @"data\git", "Missing - click Download Missing Tools"));
 
-        var git = PortablePaths.GitExe is not null
-            ? await ProcessRunner.GetVersionAsync(PortablePaths.GitExe)
-            : null;
-        if (git is not null)
-        {
-            result.Add(new PrereqItem("Git", $"{git} (portable: data\\git)", true));
-        }
-        else
-        {
-            var sys = await ProcessRunner.GetVersionAsync("git");
-            result.Add(new PrereqItem(
-                "Git",
-                sys is not null ? $"{sys} (system PATH - portable not downloaded yet)" : "Missing - click Download Missing Tools",
-                sys is not null));
-        }
-
-        return result;
+        return items.ToList();
     }
 
     /// <summary>Checks whether a portable tool binary actually runs
@@ -126,6 +94,92 @@ public sealed class PortableToolsService
         }
     }
 
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+            // Best effort cleanup.
+        }
+    }
+
+    private static async Task<string> ComputeFileSha256Async(string filePath, CancellationToken token)
+    {
+        await using var stream = File.OpenRead(filePath);
+        using var sha = SHA256.Create();
+        return Convert.ToHexString(await sha.ComputeHashAsync(stream, token)).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Mengekstrak SHA-256 (64 karakter hex) milik nama berkas eksak dari body rilis GitHub
+    /// atau berkas sha256sum (mendukung format `file: hash`, tabel Markdown `| file | hash |`,
+    /// dan `hash  file`). Menolak nama berkas yang hanya cocok parsial seperti `.exe.sha256`.
+    /// </summary>
+    public static string? ParseReleaseBodySha256(string? body, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(body) || string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        var filePattern = new Regex(
+            @"(?<![A-Za-z0-9._-])" + Regex.Escape(fileName.Trim()) + @"(?![A-Za-z0-9._-])",
+            RegexOptions.IgnoreCase);
+        var hashPattern = new Regex(@"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])");
+
+        foreach (var rawLine in body.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.TrimStart('\uFEFF');
+            if (!filePattern.IsMatch(line))
+            {
+                continue;
+            }
+
+            var hashMatch = hashPattern.Match(line);
+            if (hashMatch.Success)
+            {
+                return hashMatch.Groups[1].Value.ToLowerInvariant();
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Memverifikasi SHA-256 zip Node.js terhadap berkas resmi SHASUMS256.txt.</summary>
+    public async Task<(bool Ok, string Detail)> VerifyNodeZipChecksumAsync(string version, string zipPath, string zipFileName, CancellationToken token = default)
+    {
+        try
+        {
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(30));
+            var text = await Http.GetStringAsync(NodeChecksumsUrl(version), reqCts.Token);
+            var expected = ParseFrpChecksumText(text, zipFileName);
+            if (expected is null)
+            {
+                return (false, "Node.js SHASUMS256.txt does not list " + zipFileName + ".");
+            }
+
+            var actual = await ComputeFileSha256Async(zipPath, token);
+            return actual == expected
+                ? (true, "Node.js zip SHA-256 verified.")
+                : (false, "Node.js zip SHA-256 mismatch - download may be corrupted.");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, "Node.js checksum verification failed: " + ex.Message);
+        }
+    }
+
     /// <summary>Verifies a downloaded frp zip against the official SHA-256
     /// checksums published by the frp project (frp_sha256_checksums.txt —
     /// NOTE: no version in the file name; frp_{version}_checksums.txt
@@ -141,9 +195,7 @@ public sealed class PortableToolsService
                 return (false, "frp checksum file does not list " + FrpService.FrpZipFileName + ".");
             }
 
-            await using var stream = File.OpenRead(zipPath);
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            var hash = Convert.ToHexString(await sha.ComputeHashAsync(stream, token)).ToLowerInvariant();
+            var hash = await ComputeFileSha256Async(zipPath, token);
             return hash == expected
                 ? (true, "frp zip SHA-256 verified.")
                 : (false, "frp zip SHA-256 mismatch - download may be corrupted.");
@@ -261,11 +313,13 @@ public sealed class PortableToolsService
     }
 
     /// <summary>Menentukan versi Node.js 22.x terbaru dari index resmi, fallback ke versi ter-pin.</summary>
-    public async Task<string> ResolveNodeVersionAsync()
+    public async Task<string> ResolveNodeVersionAsync(CancellationToken token = default)
     {
         try
         {
-            var json = await Http.GetStringAsync(NodeIndexUrl);
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(20));
+            var json = await Http.GetStringAsync(NodeIndexUrl, reqCts.Token);
             using var doc = JsonDocument.Parse(json);
             foreach (var item in doc.RootElement.EnumerateArray())
             {
@@ -276,6 +330,10 @@ public sealed class PortableToolsService
                 }
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
         catch
         {
             // Fallback ke versi stabil ter-pin jika offline / gagal query.
@@ -285,31 +343,63 @@ public sealed class PortableToolsService
     }
 
     /// <summary>Mencari URL aset rilis terbaru di GitHub Releases API.</summary>
-    public async Task<string?> ResolveGitHubAssetAsync(string owner, string repo, string assetNameContains)
+    public async Task<string?> ResolveGitHubAssetAsync(string owner, string repo, string assetNameContains, CancellationToken token = default)
+    {
+        var resolved = await ResolveGitHubAssetAsync(
+            owner,
+            repo,
+            name => name.Contains(assetNameContains, StringComparison.OrdinalIgnoreCase),
+            token);
+        return resolved?.DownloadUrl;
+    }
+
+    /// <summary>Mencari URL, nama file eksak, dan SHA-256 dari body rilis GitHub berdasarkan predikat nama aset.</summary>
+    public async Task<(string DownloadUrl, string FileName, string? ExpectedSha256)?> ResolveGitHubAssetAsync(
+        string owner,
+        string repo,
+        Func<string, bool> namePredicate,
+        CancellationToken token = default,
+        string? tag = null)
     {
         try
         {
-            var json = await Http.GetStringAsync($"{GitHubApiBase}{owner}/{repo}/releases/latest");
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(20));
+            var url = string.IsNullOrWhiteSpace(tag)
+                ? $"{GitHubApiBase}{owner}/{repo}/releases/latest"
+                : $"{GitHubApiBase}{owner}/{repo}/releases/tags/{Uri.EscapeDataString(tag)}";
+            var json = await Http.GetStringAsync(url, reqCts.Token);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            if (root.TryGetProperty("prerelease", out var pre) && pre.GetBoolean())
+            if (string.IsNullOrWhiteSpace(tag) &&
+                root.TryGetProperty("prerelease", out var pre) && pre.GetBoolean())
             {
                 return null;
             }
 
-            if (!root.TryGetProperty("assets", out var assets))
+            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
             {
                 return null;
             }
 
+            var body = root.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() : null;
             foreach (var asset in assets.EnumerateArray())
             {
                 var name = asset.GetProperty("name").GetString() ?? string.Empty;
-                if (name.Contains(assetNameContains, StringComparison.OrdinalIgnoreCase))
+                if (namePredicate(name))
                 {
-                    return asset.GetProperty("browser_download_url").GetString();
+                    var dlUrl = asset.GetProperty("browser_download_url").GetString();
+                    if (!string.IsNullOrWhiteSpace(dlUrl))
+                    {
+                        var sha = ParseReleaseBodySha256(body, name);
+                        return (dlUrl, name, sha);
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -319,7 +409,7 @@ public sealed class PortableToolsService
         return null;
     }
 
-    /// <summary>Memastikan Node.js portable tersedia di data\node (ekstraksi rekursif penuh).</summary>
+    /// <summary>Memastikan Node.js portable tersedia di data\node (ekstraksi rekursif penuh + verifikasi SHA-256).</summary>
     public async Task<(bool Ok, string Detail)> EnsureNodeAsync(
         IProgress<DownloadProgress>? progress,
         Action<string> log,
@@ -338,7 +428,7 @@ public sealed class PortableToolsService
             log("Node.js portable file is corrupt (version check failed) - re-downloading.");
         }
 
-        var version = await ResolveNodeVersionAsync();
+        var version = await ResolveNodeVersionAsync(token);
         var fileName = $"node-v{version}-win-x64.zip";
         var url = NodeZipUrl(version);
         log($"Downloading Node.js v{version} portable (~36 MB)...");
@@ -350,9 +440,6 @@ public sealed class PortableToolsService
         }
         catch (OperationCanceledException)
         {
-            // Pembatalan harus diteruskan, bukan ditelan jadi "download
-            // failed": DownloadToolsAsync menangkapnya sebagai
-            // "Download cancelled.".
             throw;
         }
         catch (Exception ex)
@@ -360,14 +447,30 @@ public sealed class PortableToolsService
             return (false, "Node.js download failed: " + ex.Message);
         }
 
+        bool checksumOk;
+        string checksumDetail;
         try
         {
-            var extractTo = Path.Combine(PortablePaths.DownloadsDir, "node-extract");
-            if (Directory.Exists(extractTo))
-            {
-                Directory.Delete(extractTo, recursive: true);
-            }
+            (checksumOk, checksumDetail) = await VerifyNodeZipChecksumAsync(version, zipPath, fileName, token);
+        }
+        catch (OperationCanceledException)
+        {
+            TryDeleteFile(zipPath);
+            throw;
+        }
 
+        if (!checksumOk)
+        {
+            TryDeleteFile(zipPath);
+            return (false, checksumDetail);
+        }
+
+        log(checksumDetail);
+
+        var extractTo = Path.Combine(PortablePaths.DownloadsDir, "node-extract");
+        try
+        {
+            TryDeleteDirectory(extractTo);
             ZipFile.ExtractToDirectory(zipPath, extractTo);
             var inner = Path.Combine(extractTo, $"node-v{version}-win-x64");
             if (!Directory.Exists(inner))
@@ -376,12 +479,15 @@ public sealed class PortableToolsService
             }
 
             CopyDirectoryRecursive(inner, PortablePaths.NodeDir);
-            File.Delete(zipPath);
-            Directory.Delete(extractTo, recursive: true);
         }
         catch (Exception ex)
         {
             return (false, "Node.js extract failed: " + ex.Message);
+        }
+        finally
+        {
+            TryDeleteFile(zipPath);
+            TryDeleteDirectory(extractTo);
         }
 
         var verified = await ProcessRunner.GetVersionAsync(PortablePaths.NodeExe);
@@ -390,7 +496,7 @@ public sealed class PortableToolsService
             : (false, "Node.js extracted but node.exe failed to run.");
     }
 
-    /// <summary>Memastikan cloudflared portable tersedia di data\cloudflared.</summary>
+    /// <summary>Memastikan cloudflared portable tersedia di data\cloudflared (dengan verifikasi SHA-256 rilis).</summary>
     public async Task<(bool Ok, string Detail)> EnsureCloudflaredAsync(
         IProgress<DownloadProgress>? progress,
         Action<string> log,
@@ -408,20 +514,19 @@ public sealed class PortableToolsService
             log("cloudflared portable file is corrupt (version check failed) - re-downloading.");
         }
 
-        var url = await ResolveGitHubAssetAsync("cloudflare", "cloudflared", "cloudflared-windows-amd64.exe")
-            ?? CloudflaredLatestUrl;
+        var resolved = await ResolveGitHubAssetAsync("cloudflare", "cloudflared", IsCloudflaredWindowsAmd64Asset, token);
+        var url = resolved?.DownloadUrl ?? CloudflaredLatestUrl;
+        var expectedSha = resolved?.ExpectedSha256;
         log("Downloading cloudflared portable (~50 MB)...");
         Directory.CreateDirectory(PortablePaths.CloudflaredDir);
+        var stagedPath = Path.Combine(PortablePaths.DownloadsDir, "cloudflared-windows-amd64.exe");
 
         try
         {
-            await DownloadFileAsync(url, PortablePaths.CloudflaredExe, "cloudflared-windows-amd64.exe", progress, token);
+            await DownloadFileAsync(url, stagedPath, "cloudflared-windows-amd64.exe", progress, token);
         }
         catch (OperationCanceledException)
         {
-            // Pembatalan harus diteruskan, bukan ditelan jadi "download
-            // failed": DownloadToolsAsync menangkapnya sebagai
-            // "Download cancelled.".
             throw;
         }
         catch (Exception ex)
@@ -429,10 +534,45 @@ public sealed class PortableToolsService
             return (false, "cloudflared download failed: " + ex.Message);
         }
 
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(expectedSha))
+            {
+                var actualSha = await ComputeFileSha256Async(stagedPath, token);
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFile(stagedPath);
+                    return (false, "cloudflared SHA-256 mismatch - download may be corrupted.");
+                }
+
+                log("cloudflared SHA-256 verified.");
+            }
+            else
+            {
+                log("WARNING: GitHub release SHA-256 unavailable for cloudflared (API fallback) - verifying binary execution.");
+            }
+
+            File.Move(stagedPath, PortablePaths.CloudflaredExe, overwrite: true);
+        }
+        catch (OperationCanceledException)
+        {
+            TryDeleteFile(stagedPath);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            TryDeleteFile(stagedPath);
+            return (false, "cloudflared install failed: " + ex.Message);
+        }
+
         var verified = await ProcessRunner.GetVersionAsync(PortablePaths.CloudflaredExe);
-        return verified is not null
-            ? (true, "cloudflared portable ready: " + verified)
-            : (false, "cloudflared downloaded but failed to run.");
+        if (verified is null)
+        {
+            TryDeleteFile(PortablePaths.CloudflaredExe);
+            return (false, "cloudflared downloaded but failed to run.");
+        }
+
+        return (true, "cloudflared portable ready: " + verified);
     }
 
     /// <summary>Memastikan frpc portable tersedia di data\frp (ekstraksi zip frp 0.72.1).</summary>
@@ -494,31 +634,28 @@ public sealed class PortableToolsService
 
         log(checksumDetail);
 
+        var extractTo = Path.Combine(PortablePaths.DownloadsDir, "frp-extract");
         try
         {
-            var extractTo = Path.Combine(PortablePaths.DownloadsDir, "frp-extract");
-            if (Directory.Exists(extractTo))
-            {
-                Directory.Delete(extractTo, recursive: true);
-            }
-
+            TryDeleteDirectory(extractTo);
             ZipFile.ExtractToDirectory(zipPath, extractTo);
             var inner = Path.Combine(extractTo, FrpService.FrpZipInnerFolder, "frpc.exe");
             if (!File.Exists(inner))
             {
-                TryDeleteFile(zipPath);
                 return (false, "frpc zip extracted but frpc.exe not found.");
             }
 
             Directory.CreateDirectory(PortablePaths.FrpDir);
             File.Copy(inner, PortablePaths.FrpcExe, overwrite: true);
-            File.Delete(zipPath);
-            Directory.Delete(extractTo, recursive: true);
         }
         catch (Exception ex)
         {
-            TryDeleteFile(zipPath);
             return (false, "frpc extract failed: " + ex.Message);
+        }
+        finally
+        {
+            TryDeleteFile(zipPath);
+            TryDeleteDirectory(extractTo);
         }
 
         var verified = await ProcessRunner.GetVersionAsync(PortablePaths.FrpcExe);
@@ -527,7 +664,7 @@ public sealed class PortableToolsService
             : (false, "frpc extracted but frpc.exe failed to run.");
     }
 
-    /// <summary>Memastikan PortableGit tersedia di data\git (ekstraksi SFX otomatis).</summary>
+    /// <summary>Memastikan PortableGit 64-bit tersedia di data\git (verifikasi SHA-256 + ekstraksi SFX).</summary>
     public async Task<(bool Ok, string Detail)> EnsureGitAsync(
         IProgress<DownloadProgress>? progress,
         Action<string> log,
@@ -545,15 +682,14 @@ public sealed class PortableToolsService
             log("PortableGit file is corrupt (version check failed) - re-downloading.");
         }
 
-        var fileName = $"PortableGit-{FallbackGitVersion}-64-bit.7z.exe";
-        var url = await ResolveGitHubAssetAsync("git-for-windows", "git", "PortableGit-")
-            ?? GitFallbackUrl(fileName);
-        if (url.Contains("PortableGit-", StringComparison.Ordinal))
-        {
-            fileName = url.Split('/').Last();
-        }
+        var fallbackFileName = $"PortableGit-{FallbackGitVersion}-64-bit.7z.exe";
+        var resolved = await ResolveGitHubAssetAsync("git-for-windows", "git", IsPortableGit64Asset, token)
+            ?? await ResolveGitHubAssetAsync("git-for-windows", "git", IsPortableGit64Asset, token, tag: FallbackGitTag);
+        var url = resolved?.DownloadUrl ?? GitFallbackUrl(fallbackFileName);
+        var fileName = resolved?.FileName ?? fallbackFileName;
+        var expectedSha = resolved?.ExpectedSha256;
 
-        log("Downloading PortableGit (~70 MB)...");
+        log($"Downloading {fileName} (~70 MB)...");
         var sfxPath = Path.Combine(PortablePaths.DownloadsDir, fileName);
         try
         {
@@ -561,9 +697,6 @@ public sealed class PortableToolsService
         }
         catch (OperationCanceledException)
         {
-            // Pembatalan harus diteruskan, bukan ditelan jadi "download
-            // failed": DownloadToolsAsync menangkapnya sebagai
-            // "Download cancelled.".
             throw;
         }
         catch (Exception ex)
@@ -571,25 +704,47 @@ public sealed class PortableToolsService
             return (false, "PortableGit download failed: " + ex.Message);
         }
 
-        log("Extracting PortableGit (this can take a minute)...");
-        Directory.CreateDirectory(PortablePaths.GitDir);
-        var (exit, output) = await ProcessRunner.RunCommandAsync(
-            sfxPath,
-            new[] { "-y", "-o" + PortablePaths.GitDir },
-            PortablePaths.DataRoot,
-            log,
-            timeoutSeconds: 600);
-
         try
         {
-            if (File.Exists(sfxPath))
+            if (!string.IsNullOrWhiteSpace(expectedSha))
             {
-                File.Delete(sfxPath);
+                var actualSha = await ComputeFileSha256Async(sfxPath, token);
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDeleteFile(sfxPath);
+                    return (false, "PortableGit SHA-256 mismatch - SFX archive was not executed.");
+                }
+
+                log("PortableGit SHA-256 verified.");
+            }
+            else
+            {
+                log("WARNING: GitHub release SHA-256 unavailable for PortableGit (API fallback) - continuing extraction.");
             }
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // Pembersihan arsip SFX bersifat best-effort.
+            TryDeleteFile(sfxPath);
+            throw;
+        }
+
+        log("Extracting PortableGit (this can take a minute)...");
+        Directory.CreateDirectory(PortablePaths.GitDir);
+        int exit;
+        string output;
+        try
+        {
+            (exit, output) = await ProcessRunner.RunCommandAsync(
+                sfxPath,
+                new[] { "-y", "-o" + PortablePaths.GitDir },
+                PortablePaths.DataRoot,
+                log,
+                timeoutSeconds: 600,
+                ct: token);
+        }
+        finally
+        {
+            TryDeleteFile(sfxPath);
         }
 
         if (exit != 0)
