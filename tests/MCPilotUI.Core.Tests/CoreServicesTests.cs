@@ -1650,5 +1650,126 @@ public sealed class CoreServicesTests : IDisposable
             Assert.True(File.Exists(marker), $"Launch command did not run for '{dirName}'.");
         }
     }
+
+    [Fact]
+    public async Task AppUpdateService_UpdateSwapScriptRollsBackBackupWhenStagedFileMissing()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var appDir = Path.Combine(_tempRoot, "Rollback & Test 100%");
+        var dlDir = Path.Combine(appDir, "data", "downloads");
+        Directory.CreateDirectory(dlDir);
+
+        var target = Path.Combine(appDir, "MCPilotUI.exe");
+        var missingStaged = Path.Combine(appDir, "MCPilotUI.exe.new");
+        var backup = Path.Combine(appDir, "MCPilotUI.exe.old");
+        var marker = Path.Combine(appDir, "launched.txt");
+        File.WriteAllText(target, "ORIGINAL_BINARY");
+
+        // Use a non-existent PID so :wait_exit exits immediately and hits :swap_exe rollback.
+        const int exitedPid = 999999;
+        var scriptPath = Path.Combine(dlDir, "mcpilotui-rollback.cmd");
+        var launchOverride = $"echo LAUNCHED > \"{marker.Replace("%", "%%")}\"";
+        var script = AppUpdateService.BuildUpdateSwapScript(exitedPid, target, missingStaged, backup, launchOverride);
+        File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+        using var cmd = Process.Start(new ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            WorkingDirectory = appDir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            Arguments = $"/d /c \"\"{scriptPath}\"\"",
+        })!;
+
+        var stderrTask = cmd.StandardError.ReadToEndAsync();
+        var stdoutTask = cmd.StandardOutput.ReadToEndAsync();
+        await cmd.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(45));
+        var stderr = await stderrTask;
+        _ = await stdoutTask;
+
+        Assert.Equal(0, cmd.ExitCode);
+        Assert.Equal(string.Empty, stderr.Trim());
+        Assert.True(File.Exists(target), "Original binary must be restored after rollback.");
+        Assert.Equal("ORIGINAL_BINARY", File.ReadAllText(target));
+        Assert.False(File.Exists(backup), "Backup file must be moved back to target.");
+        Assert.False(File.Exists(marker), "Launch command must not run when swap fails and rolls back.");
+        Assert.False(File.Exists(scriptPath), "Update .cmd must still self-delete after rollback.");
+    }
+
+    [Fact]
+    public async Task PortableToolsService_AssetDigestParserAndMandatorySha256Verification()
+    {
+        Assert.True(PortableToolsService.IsValidSha256(PortableToolsService.FallbackCloudflaredSha256));
+        Assert.True(PortableToolsService.IsValidSha256(PortableToolsService.FallbackGitSha256));
+
+        var validHash = new string('a', 64);
+        Assert.Equal(validHash, PortableToolsService.ParseAssetDigestSha256("sha256:" + validHash.ToUpperInvariant()));
+        Assert.Equal(validHash, PortableToolsService.ParseAssetDigestSha256(validHash));
+        Assert.Null(PortableToolsService.ParseAssetDigestSha256("sha256:tooshort"));
+        Assert.Null(PortableToolsService.ParseAssetDigestSha256("sha256:" + new string('z', 64)));
+        Assert.Null(PortableToolsService.ParseAssetDigestSha256(null));
+
+        // API result with valid SHA-256 is preferred.
+        var live = PortableToolsService.ResolveVerifiedDownload(
+            ("https://example.test/live.exe", "live.exe", validHash),
+            "https://example.test/fallback.exe",
+            "fallback.exe",
+            PortableToolsService.FallbackCloudflaredSha256);
+        Assert.False(live.UsedFallback);
+        Assert.Equal("https://example.test/live.exe", live.DownloadUrl);
+        Assert.Equal(validHash, live.ExpectedSha256);
+
+        // API result missing SHA-256 MUST fall back to pinned release + pinned SHA-256.
+        var noHashFallback = PortableToolsService.ResolveVerifiedDownload(
+            ("https://example.test/unverified.exe", "unverified.exe", null),
+            "https://example.test/fallback.exe",
+            "fallback.exe",
+            PortableToolsService.FallbackCloudflaredSha256);
+        Assert.True(noHashFallback.UsedFallback);
+        Assert.Equal("https://example.test/fallback.exe", noHashFallback.DownloadUrl);
+        Assert.Equal(PortableToolsService.FallbackCloudflaredSha256, noHashFallback.ExpectedSha256);
+
+        // Null API result (e.g. GitHub rate limit) MUST fall back to pinned release + pinned SHA-256.
+        var nullApiFallback = PortableToolsService.ResolveVerifiedDownload(
+            null,
+            "https://example.test/git-fallback.exe",
+            "PortableGit-2.53.0.2-64-bit.7z.exe",
+            PortableToolsService.FallbackGitSha256);
+        Assert.True(nullApiFallback.UsedFallback);
+        Assert.Equal(PortableToolsService.FallbackGitSha256, nullApiFallback.ExpectedSha256);
+
+        // Mandatory SHA-256 file verification: rejects missing, invalid, and mismatched checksums.
+        var sampleFile = Path.Combine(_tempRoot, "sample.bin");
+        await File.WriteAllBytesAsync(sampleFile, Encoding.UTF8.GetBytes("mcpilot-verify-payload"));
+        var expectedActual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes("mcpilot-verify-payload"))).ToLowerInvariant();
+
+        var (missingOk, missingMsg) = await PortableToolsService.VerifyFileSha256Async(sampleFile, null, "cloudflared");
+        Assert.False(missingOk);
+        Assert.Contains("missing or invalid", missingMsg, StringComparison.OrdinalIgnoreCase);
+
+        var (mismatchOk, mismatchMsg) = await PortableToolsService.VerifyFileSha256Async(sampleFile, new string('0', 64), "PortableGit");
+        Assert.False(mismatchOk);
+        Assert.Contains("mismatch", mismatchMsg, StringComparison.OrdinalIgnoreCase);
+
+        var (matchOk, matchMsg) = await PortableToolsService.VerifyFileSha256Async(sampleFile, expectedActual.ToUpperInvariant(), "PortableGit");
+        Assert.True(matchOk, matchMsg);
+        Assert.Contains("verified", matchMsg, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SetupService_UsesPinnedMcpilotServerRepository()
+    {
+        Assert.Equal("https://github.com/aozora-kenzu/mcpilot-server.git", SetupService.RepoUrl);
+        Assert.DoesNotContain("antigravity-gemini-mcp", SetupService.RepoUrl, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(40, SetupService.PinnedCommit.Length);
+        Assert.All(SetupService.PinnedCommit, c => Assert.True(Uri.IsHexDigit(c), $"Invalid hex char '{c}' in PinnedCommit."));
+    }
 }
 

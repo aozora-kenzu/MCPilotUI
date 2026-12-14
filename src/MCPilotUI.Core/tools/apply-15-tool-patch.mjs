@@ -1,4 +1,4 @@
-// apply-15-tool-patch.mjs — patch 15-tool bawaan untuk antigravity-gemini-mcp.
+// apply-15-tool-patch.mjs — patch 15-tool bawaan untuk mcpilot-server.
 // Jalankan: node apply-15-tool-patch.mjs <repoPath>
 // Menambahkan 5 write tools (write_file, edit_file, delete_file, delete_directory, create_directory)
 // dan auto-load AGENTS.md ke instruksi server secara idempotent & aman dengan backup *.bak.

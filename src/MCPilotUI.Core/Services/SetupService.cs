@@ -6,9 +6,12 @@ namespace MCPilotUI.Core.Services;
 /// </summary>
 public sealed class SetupService
 {
-    private const string RepoUrl = "https://github.com/tamekuniz/antigravity-gemini-mcp.git";
+    public const string RepoUrl = "https://github.com/aozora-kenzu/mcpilot-server.git";
 
-    /// <summary>Clone repo MCP dengan Git portable lalu otomatis memasang patch 15-tool.</summary>
+    /// <summary>Commit terverifikasi dari aozora-kenzu/mcpilot-server yang kompatibel dengan ToolPatchService.</summary>
+    public const string PinnedCommit = "3d44048e08701154f29e4ba87b3d8c1f03bf30a6";
+
+    /// <summary>Clone repo MCP dengan Git portable, pin ke commit teruji, lalu otomatis memasang patch 15-tool.</summary>
     public async Task<(bool Ok, string Detail)> CloneRepoAsync(string repoPath, Action<string> log)
     {
         var cleanRepoPath = Path.TrimEndingDirectorySeparator((repoPath ?? string.Empty).Trim());
@@ -38,7 +41,7 @@ public sealed class SetupService
 
         Directory.CreateDirectory(parent);
 
-        log("Cloning MCP server repository (this can take a minute)...");
+        log($"Cloning mcpilot-server repository ({RepoUrl})...");
         var (exit, output) = await ProcessRunner.RunCommandAsync(
             git,
             new[] { "clone", RepoUrl, folder },
@@ -51,13 +54,39 @@ public sealed class SetupService
             return (false, $"git clone failed (exit {exit}). {output.Trim()}");
         }
 
-        if (!File.Exists(Path.Combine(cleanRepoPath, "src", "server.mjs")))
+        log($"Checking out pinned commit {PinnedCommit[..12]}...");
+        var (pinExit, pinOutput) = await ProcessRunner.RunCommandAsync(
+            git,
+            new[] { "checkout", "--detach", PinnedCommit },
+            cleanRepoPath,
+            log,
+            timeoutSeconds: 120);
+
+        if (pinExit != 0)
         {
-            return (false, $"Clone completed but src/server.mjs was not found in {cleanRepoPath}.");
+            return (false, $"git checkout {PinnedCommit[..12]} failed (exit {pinExit}). {pinOutput.Trim()}");
+        }
+
+        var (revExit, revOutput) = await ProcessRunner.RunCommandAsync(
+            git,
+            new[] { "rev-parse", "HEAD" },
+            cleanRepoPath,
+            timeoutSeconds: 30);
+
+        var actualHead = (revOutput ?? string.Empty).Trim();
+        if (revExit != 0 || !string.Equals(actualHead, PinnedCommit, StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, $"Pinned commit verification failed: expected {PinnedCommit}, got '{actualHead}'.");
+        }
+
+        if (!File.Exists(Path.Combine(cleanRepoPath, "src", "server.mjs")) ||
+            !File.Exists(Path.Combine(cleanRepoPath, "src", "tools.mjs")))
+        {
+            return (false, $"Clone completed but src/server.mjs or src/tools.mjs was not found in {cleanRepoPath}.");
         }
 
         var (freshOk, freshDetail) = await ToolPatchService.ApplyDefaultPatchAsync(cleanRepoPath, log);
-        return (freshOk, $"Repo cloned to {cleanRepoPath}. {freshDetail}");
+        return (freshOk, $"Repo cloned to {cleanRepoPath} (commit {PinnedCommit[..12]}). {freshDetail}");
     }
 
     /// <summary>Menulis ALLOWED_ROOTS, PUBLIC_BASE_URL, PORT, dan HOST=127.0.0.1 ke file .env repo.</summary>

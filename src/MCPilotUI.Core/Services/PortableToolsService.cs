@@ -25,11 +25,16 @@ public sealed class PortableToolsService
     }
 
     public const string FallbackNodeVersion = "22.20.0";
+    public const string FallbackCloudflaredTag = "2026.12.0";
+    public const string FallbackCloudflaredFileName = "cloudflared-windows-amd64.exe";
+    public const string FallbackCloudflaredSha256 = "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba";
     public const string FallbackGitVersion = "2.53.0.2";
     public const string FallbackGitTag = "v2.53.0.windows.2";
+    public const string FallbackGitSha256 = "5f4f76c7d5036ea3b29fbadedcc510733b3a0ee8da57a36796e2e57a466be964";
 
     private const string NodeIndexUrl = "https://nodejs.org/dist/index.json";
-    private const string CloudflaredLatestUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
+    private const string CloudflaredFallbackUrl =
+        $"https://github.com/cloudflare/cloudflared/releases/download/{FallbackCloudflaredTag}/{FallbackCloudflaredFileName}";
     private const string GitHubApiBase = "https://api.github.com/repos/";
 
     private static string NodeZipUrl(string v) => $"https://nodejs.org/dist/v{v}/node-v{v}-win-x64.zip";
@@ -149,6 +154,71 @@ public sealed class PortableToolsService
         }
 
         return null;
+    }
+
+    private static readonly Regex StrictSha256Regex = new("^[0-9a-fA-F]{64}$", RegexOptions.Compiled);
+
+    /// <summary>Memeriksa apakah string berupa SHA-256 hex 64 karakter yang valid.</summary>
+    public static bool IsValidSha256(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && StrictSha256Regex.IsMatch(value.Trim());
+
+    /// <summary>Mengekstrak SHA-256 dari field `digest` aset GitHub Releases (format `sha256:&lt;64-hex&gt;`).</summary>
+    public static string? ParseAssetDigestSha256(string? digest)
+    {
+        if (string.IsNullOrWhiteSpace(digest))
+        {
+            return null;
+        }
+
+        var trimmed = digest.Trim();
+        if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed["sha256:".Length..].Trim();
+        }
+
+        return IsValidSha256(trimmed) ? trimmed.ToLowerInvariant() : null;
+    }
+
+    /// <summary>
+    /// Memilih aset hasil resolusi GitHub API hanya jika SHA-256 tersedia dan valid;
+    /// jika tidak, jatuh kembali ke URL + SHA-256 rilis ter-pin agar tidak ada binary yang dipasang tanpa checksum.
+    /// </summary>
+    public static (string DownloadUrl, string FileName, string ExpectedSha256, bool UsedFallback) ResolveVerifiedDownload(
+        (string DownloadUrl, string FileName, string? ExpectedSha256)? resolved,
+        string fallbackUrl,
+        string fallbackFileName,
+        string fallbackSha256)
+    {
+        if (resolved is { } item &&
+            !string.IsNullOrWhiteSpace(item.DownloadUrl) &&
+            !string.IsNullOrWhiteSpace(item.FileName) &&
+            IsValidSha256(item.ExpectedSha256))
+        {
+            return (item.DownloadUrl, item.FileName, item.ExpectedSha256!.Trim().ToLowerInvariant(), false);
+        }
+
+        return (fallbackUrl, fallbackFileName, fallbackSha256.Trim().ToLowerInvariant(), true);
+    }
+
+    /// <summary>Memverifikasi berkas lokal terhadap SHA-256 wajib (menolak hash kosong/invalid maupun tidak cocok).</summary>
+    public static async Task<(bool Ok, string Detail)> VerifyFileSha256Async(
+        string filePath,
+        string? expectedSha,
+        string toolLabel,
+        CancellationToken token = default)
+    {
+        if (!IsValidSha256(expectedSha))
+        {
+            return (false, $"{toolLabel} SHA-256 checksum is missing or invalid - installation aborted.");
+        }
+
+        var actualSha = await ComputeFileSha256Async(filePath, token);
+        if (!string.Equals(actualSha, expectedSha!.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return (false, $"{toolLabel} SHA-256 mismatch - download may be corrupted or tampered.");
+        }
+
+        return (true, $"{toolLabel} SHA-256 verified.");
     }
 
     /// <summary>Memverifikasi SHA-256 zip Node.js terhadap berkas resmi SHASUMS256.txt.</summary>
@@ -391,7 +461,8 @@ public sealed class PortableToolsService
                     var dlUrl = asset.GetProperty("browser_download_url").GetString();
                     if (!string.IsNullOrWhiteSpace(dlUrl))
                     {
-                        var sha = ParseReleaseBodySha256(body, name);
+                        var digest = asset.TryGetProperty("digest", out var digestEl) ? digestEl.GetString() : null;
+                        var sha = ParseAssetDigestSha256(digest) ?? ParseReleaseBodySha256(body, name);
                         return (dlUrl, name, sha);
                     }
                 }
@@ -515,15 +586,23 @@ public sealed class PortableToolsService
         }
 
         var resolved = await ResolveGitHubAssetAsync("cloudflare", "cloudflared", IsCloudflaredWindowsAmd64Asset, token);
-        var url = resolved?.DownloadUrl ?? CloudflaredLatestUrl;
-        var expectedSha = resolved?.ExpectedSha256;
+        var (url, fileName, expectedSha, usedFallback) = ResolveVerifiedDownload(
+            resolved,
+            CloudflaredFallbackUrl,
+            FallbackCloudflaredFileName,
+            FallbackCloudflaredSha256);
+        if (usedFallback)
+        {
+            log($"Using pinned cloudflared release {FallbackCloudflaredTag} with verified SHA-256 fallback.");
+        }
+
         log("Downloading cloudflared portable (~50 MB)...");
         Directory.CreateDirectory(PortablePaths.CloudflaredDir);
-        var stagedPath = Path.Combine(PortablePaths.DownloadsDir, "cloudflared-windows-amd64.exe");
+        var stagedPath = Path.Combine(PortablePaths.DownloadsDir, fileName);
 
         try
         {
-            await DownloadFileAsync(url, stagedPath, "cloudflared-windows-amd64.exe", progress, token);
+            await DownloadFileAsync(url, stagedPath, fileName, progress, token);
         }
         catch (OperationCanceledException)
         {
@@ -536,22 +615,14 @@ public sealed class PortableToolsService
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(expectedSha))
+            var (checksumOk, checksumDetail) = await VerifyFileSha256Async(stagedPath, expectedSha, "cloudflared", token);
+            if (!checksumOk)
             {
-                var actualSha = await ComputeFileSha256Async(stagedPath, token);
-                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
-                {
-                    TryDeleteFile(stagedPath);
-                    return (false, "cloudflared SHA-256 mismatch - download may be corrupted.");
-                }
-
-                log("cloudflared SHA-256 verified.");
-            }
-            else
-            {
-                log("WARNING: GitHub release SHA-256 unavailable for cloudflared (API fallback) - verifying binary execution.");
+                TryDeleteFile(stagedPath);
+                return (false, checksumDetail);
             }
 
+            log(checksumDetail);
             File.Move(stagedPath, PortablePaths.CloudflaredExe, overwrite: true);
         }
         catch (OperationCanceledException)
@@ -685,9 +756,15 @@ public sealed class PortableToolsService
         var fallbackFileName = $"PortableGit-{FallbackGitVersion}-64-bit.7z.exe";
         var resolved = await ResolveGitHubAssetAsync("git-for-windows", "git", IsPortableGit64Asset, token)
             ?? await ResolveGitHubAssetAsync("git-for-windows", "git", IsPortableGit64Asset, token, tag: FallbackGitTag);
-        var url = resolved?.DownloadUrl ?? GitFallbackUrl(fallbackFileName);
-        var fileName = resolved?.FileName ?? fallbackFileName;
-        var expectedSha = resolved?.ExpectedSha256;
+        var (url, fileName, expectedSha, usedFallback) = ResolveVerifiedDownload(
+            resolved,
+            GitFallbackUrl(fallbackFileName),
+            fallbackFileName,
+            FallbackGitSha256);
+        if (usedFallback)
+        {
+            log($"Using pinned PortableGit release {FallbackGitTag} with verified SHA-256 fallback.");
+        }
 
         log($"Downloading {fileName} (~70 MB)...");
         var sfxPath = Path.Combine(PortablePaths.DownloadsDir, fileName);
@@ -706,21 +783,14 @@ public sealed class PortableToolsService
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(expectedSha))
+            var (checksumOk, checksumDetail) = await VerifyFileSha256Async(sfxPath, expectedSha, "PortableGit", token);
+            if (!checksumOk)
             {
-                var actualSha = await ComputeFileSha256Async(sfxPath, token);
-                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
-                {
-                    TryDeleteFile(sfxPath);
-                    return (false, "PortableGit SHA-256 mismatch - SFX archive was not executed.");
-                }
+                TryDeleteFile(sfxPath);
+                return (false, checksumDetail + " SFX archive was not executed.");
+            }
 
-                log("PortableGit SHA-256 verified.");
-            }
-            else
-            {
-                log("WARNING: GitHub release SHA-256 unavailable for PortableGit (API fallback) - continuing extraction.");
-            }
+            log(checksumDetail);
         }
         catch (OperationCanceledException)
         {

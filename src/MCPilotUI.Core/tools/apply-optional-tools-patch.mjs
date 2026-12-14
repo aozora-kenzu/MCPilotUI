@@ -1,4 +1,4 @@
-// apply-optional-tools-patch.mjs — patch 22 optional tools untuk local-mcp (antigravity-gemini-mcp).
+// apply-optional-tools-patch.mjs — patch 22 optional tools untuk local-mcp (mcpilot-server).
 // Jalankan: node apply-optional-tools-patch.mjs <repoPath> <comma-separated-tool-names>
 // Idempotent & reversible: menghapus blok optional lama lalu menyisipkan tool yang dipilih.
 

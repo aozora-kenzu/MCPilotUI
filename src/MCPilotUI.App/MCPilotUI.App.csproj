@@ -16,7 +16,7 @@
     <!-- Identitas aplikasi & metadata versi (AssemblyVersion & FileVersion diturunkan otomatis dari Version) -->
     <AssemblyName>MCPilotUI</AssemblyName>
     <RootNamespace>MCPilotUI.App</RootNamespace>
-    <Version>1.1.2</Version>
+    <Version>1.1.3</Version>
     <Product>MCPilotUI</Product>
     <Title>MCPilotUI</Title>
     <Description>Portable Windows manager for local MCP server, Cloudflare Tunnel, and frp Tunnel with Zed-inspired GitHub Dark UI.</Description>
