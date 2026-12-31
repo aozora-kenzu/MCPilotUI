@@ -34,6 +34,7 @@ Built with <strong>.NET 10</strong> + <strong>Avalonia UI 12</strong> &middot; Z
   <a href="https://t.me/AozoraKZ"><img src="https://badges.botsec.dev/badge/Telegram-2CA5E0?logo=telegram&amp;logoColor=white" alt="Telegram" /></a>
   <a href="mailto:aozora@botsec.dev"><img src="https://badges.botsec.dev/badge/Email-D14836?logo=gmail&amp;logoColor=white" alt="Email" /></a>
   <a href="https://akzhub.dev"><img src="https://badges.botsec.dev/badge/Website-58a6ff?logo=googlechrome&amp;logoColor=white" alt="Website" /></a>
+  <a href="https://m8ven.ai/mcp/aozora-kenzu/mcpilotui?s=readme"><img src="https://m8ven.ai/badge/mcp/aozora-kenzu/mcpilotui" alt="M8ven Score" /></a>
 </p>
 
 <br />
